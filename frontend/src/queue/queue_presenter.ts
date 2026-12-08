@@ -66,13 +66,15 @@ export class QueuePresenter {
 
   init(): void {
     this.disposed = false;
-    for (const { id, source, status } of this.store.items) {
-      if (source.kind === 'streaming' && status.kind !== 'ready' && status.kind !== 'failed') {
-        this.downloadItem(id, source.track);
-      }
-    }
-    this.prepareNext();
     this.disposers.push(
+      reaction(
+        () => this.store.workingItems.map((i) => i.id),
+        () => {
+          this.downloadWorkingItems();
+          this.prepareNext();
+        },
+        { fireImmediately: true, equals: comparer.shallow },
+      ),
       this.transport.onEnded(() => this.setAwaitingNext()),
       // A manual replay of the current song means it's no longer finished.
       reaction(
@@ -122,15 +124,15 @@ export class QueuePresenter {
   }
 
   add(source: QueueSource): void {
-    const label = sourceLabel(source);
-    const id = `queue-${++this.itemIdCounter}`;
-    this.store.items.push({ id, ...label, source, status: { kind: 'waiting' } });
-    toastStore.showSuccess(`Added ${label.title} to the queue.`, { testId: 'queue-added' });
-    if (source.kind === 'streaming') {
-      this.identifyItem(id, source.track);
-      this.downloadItem(id, source.track);
-    }
-    this.prepareNext();
+    const { title } = this.enqueue(source);
+    toastStore.showSuccess(`Added ${title} to the queue.`, { testId: 'queue-added' });
+  }
+
+  addAll(sources: QueueSource[]): void {
+    if (sources.length === 0) return;
+    if (sources.length === 1) return this.add(sources[0]);
+    for (const source of sources) this.enqueue(source);
+    toastStore.showSuccess(`Added ${sources.length} songs to the queue.`, { testId: 'queue-added' });
   }
 
   move(id: QueueItemId, toIndex: number): void {
@@ -167,6 +169,21 @@ export class QueuePresenter {
     else this.songIo.clearSong();
     this.store.nowPlaying = undefined;
     this.store.awaitingNext = true;
+  }
+
+  private enqueue(source: QueueSource): { title: string } {
+    const label = sourceLabel(source);
+    const id = `queue-${++this.itemIdCounter}`;
+    this.store.items.push({ id, ...label, source, status: { kind: 'waiting' } });
+    if (source.kind === 'streaming') this.identifyItem(id, source.track);
+    return label;
+  }
+
+  private downloadWorkingItems(): void {
+    for (const { id, source, status } of this.store.workingItems) {
+      if (source.kind !== 'streaming' || status.kind === 'ready' || this.downloads.has(id)) continue;
+      this.downloadItem(id, source.track);
+    }
   }
 
   /** Relabels the item as soon as its song is known; its prepare reuses the same lookup. */
@@ -253,6 +270,8 @@ export class QueuePresenter {
         this.update(item.id, { status: { kind: 'waiting' } });
       } else {
         const message = err instanceof Error ? err.message : String(err);
+        this.downloads.get(item.id)?.controller.abort();
+        this.downloads.delete(item.id);
         this.update(item.id, { status: { kind: 'failed', message } });
         const title = this.store.items.find((i) => i.id === item.id)?.title ?? item.title;
         if (!isBackendUnreachable(err)) toastStore.showError(`Could not prepare ${title}: ${message}`);

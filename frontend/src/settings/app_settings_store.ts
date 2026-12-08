@@ -30,6 +30,10 @@ export const DEFAULT_LYRIC_FONT_SIZE_PX = 26;
 export const MIN_LYRIC_FONT_SIZE_PX = 14;
 export const MAX_LYRIC_FONT_SIZE_PX = 48;
 
+export const DEFAULT_DOWNLOAD_AHEAD = 5;
+export const MIN_DOWNLOAD_AHEAD = 1;
+export const MAX_DOWNLOAD_AHEAD = 50;
+
 /**
  * Device-global app settings that persist across songs and app launches: the
  * lyrics-alignment backend URL today, with room for future global preferences.
@@ -97,6 +101,9 @@ export class AppSettingsStore {
 
   /** Shader drawn over the native backing video. */
   videoEffect: VideoEffect = 'none';
+
+  /** How many upcoming songs the queue downloads and prepares ahead of playback. */
+  downloadAhead: number = DEFAULT_DOWNLOAD_AHEAD;
 
   constructor() {
     makeAutoObservable(this);

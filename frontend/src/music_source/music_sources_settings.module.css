@@ -156,3 +156,17 @@
     flex: 0 0 auto;
     border-radius: var(--radius-sm);
 }
+
+.downloadAhead {
+    composes: bodyMd from '../typography.module.css';
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 16px;
+    color: var(--color-text);
+}
+
+.countField {
+    composes: field from '../ui/form/form.module.css';
+    width: 64px;
+}

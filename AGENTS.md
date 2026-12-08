@@ -38,6 +38,16 @@ and lossless downloads as 192 kbps Opus (`audio_io.encode_transparent_opus`), lo
 downloads as they came. What's playing is decoded to `cache_dir/pcm/`, its own LRU
 under `cache_pcm_cap_bytes`.
 
+**Playlists.** Our own playlists of songs from any service live in one JSON file
+(`PLAYLISTS_PATH`: the `/config` volume in docker, the app data dir on desktop;
+`aligner/app/music/playlists.py`). Spotify playlists (read from the public embed page,
+so only the first 100 tracks) and YouTube ones (ytmusicapi) are imported as editable
+copies; Sync drops songs gone from the source, adds new ones, and keeps local edits,
+including songs removed here. A song whose service has no account here is matched to a
+search result in the background and can be re-picked by hand. Remotes edit and queue
+them through the host, with the same panel (`frontend/src/playlists/`) over a relay-backed
+`PlaylistsApi`; a song a remote adds must come from the host's own search.
+
 **One HTTP API on every platform.** The frontend talks to the backend
 (`aligner/app/main.py`) only over HTTP, through `backendFetch`; nothing branches
 on web vs desktop. The desktop app is standalone: `src-tauri/src/local_backend.rs`
@@ -232,7 +242,9 @@ and the audio plays 6 dB down because Signalsmith overshoots full scale.
 **Next-song preload.** The song next in line is readied while the current one plays,
 as soon as it's prepared (`SongIoPresenter.preload`): its streams opened off to the
 side, loudness measured, and its video loaded on the native player's second `<video>`.
-When the song ends the next starts with nothing left to wait for.
+When the song ends the next starts with nothing left to wait for. Further back, the queue
+downloads and prepares only its first `downloadAhead` songs that haven't failed (Settings >
+Music sources, default 5); the rest wait their turn (`QueueStore.workingItems`).
 
 **Streaming PCM.** The app has to fit 2-3 GB Android TVs, so a song's length must not
 show in peak memory on any platform. The backend's ffmpeg decodes all it holds: stems

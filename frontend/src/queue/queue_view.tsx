@@ -3,6 +3,7 @@ import { EllipsisVertical, GripVertical, ListMusic, ListPlus, ListStart, SkipFor
 import { observer } from 'mobx-react-lite';
 import React from 'react';
 import { MusicSearchPanel } from 'src/music_source/music_search_panel';
+import { PlaylistsPanel } from 'src/playlists/playlists_panel';
 import type { RemoteQueueStatus } from 'src/session/session_protocol';
 import { ActionMenuItem, DropdownButton } from 'src/ui/dropdown/dropdown';
 import { ScoreSpinner } from 'src/ui/score_spinner/score_spinner';
@@ -72,6 +73,7 @@ export const QueueLoadingScreen = observer(function QueueLoadingScreen() {
 const SIDEBAR_TABS: ReadonlyArray<TabOption<QueueSidebarTab>> = [
   { value: 'current', label: 'Current', testId: 'queue-tab-current' },
   { value: 'search', label: 'Search', testId: 'queue-tab-search' },
+  { value: 'playlists', label: 'Playlists', testId: 'queue-tab-playlists' },
   { value: 'history', label: 'History', testId: 'queue-tab-history' },
 ];
 
@@ -113,6 +115,8 @@ const SidebarPanel = ({ tab }: { tab: QueueSidebarTab }): React.ReactElement => 
       return <CurrentQueue />;
     case 'search':
       return <MusicSearchPanel />;
+    case 'playlists':
+      return <PlaylistsPanel />;
     case 'history':
       return <PlayedHistory />;
   }

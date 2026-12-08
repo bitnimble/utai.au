@@ -6,7 +6,7 @@ import { remotePath } from '../app_route';
 import type { SocketStatus } from '../session_client';
 import type { HostState } from '../session_protocol';
 
-export type RemoteTab = 'queue' | 'search' | 'history' | 'audio';
+export type RemoteTab = 'queue' | 'search' | 'playlists' | 'history' | 'audio';
 
 export type DragKey = 'seek' | 'volume' | 'speed' | `track:${string}`;
 

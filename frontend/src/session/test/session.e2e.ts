@@ -176,6 +176,91 @@ test('remote: searches through the host, queues, removes, drives playback, and s
   await expect.poll(() => hostQueueLength(page)).toBe(1);
 });
 
+test('remote: edits the host playlists through the host, and queues from them', async ({ page, context }) => {
+  const relay = new FakeRelay();
+  await relay.attach(page);
+  const song = (id: string, title: string): Record<string, unknown> => ({
+    id,
+    service: 'deezer',
+    title,
+    artists: 'Band',
+    sourceUrl: `u-${id}`,
+    uploaderTitled: false,
+  });
+  const roadTrip = {
+    id: 'p1',
+    name: 'Road Trip',
+    source: null,
+    entries: [
+      { id: 'e1', status: 'ready', track: song('t1', 'Alpha'), origin: null },
+      { id: 'e2', status: 'unmatched', track: null, origin: song('t2', 'Bravo') },
+      { id: 'e3', status: 'ready', track: song('t3', 'Charlie'), origin: null },
+    ],
+  };
+  const calls: string[] = [];
+  await page.route('**/api/music/**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname.replace(/^.*\/music\//, '');
+    const body = request.postDataJSON() as Record<string, unknown> | null;
+    calls.push(`${request.method()} ${path}`);
+    if (path === 'playlists') {
+      return route.fulfill({
+        json: { playlists: [{ id: 'p1', name: roadTrip.name, source: null, songCount: roadTrip.entries.length }] },
+      });
+    }
+    if (path === 'playlists/p1' && request.method() === 'PATCH') roadTrip.name = String(body?.name);
+    if (path === 'playlists/p1/entries/e2/track') {
+      roadTrip.entries[1] = { id: 'e2', status: 'ready', track: body?.track as never, origin: song('t2', 'Bravo') };
+    }
+    if (path === 'playlists/p1/entries/e1') roadTrip.entries = roadTrip.entries.filter((e) => e.id !== 'e1');
+    if (path.startsWith('playlists/p1')) return route.fulfill({ json: roadTrip });
+    if (path === 'search') return route.fulfill({ json: { results: [song('found', 'Bravo (Live)')] } });
+    return route.fulfill({ status: 500, json: { detail: 'no audio here' } });
+  });
+  await page.goto(HOST_PATH);
+  await expect(page.getByTestId('session-code')).toHaveText(E2E_SESSION_ID);
+  await page.getByTestId('queue-open').click();
+  await page.getByTestId('queue-tab-playlists').click();
+  await page.getByTestId('playlist-row').click();
+  await expect(page.getByTestId('playlist-name')).toHaveValue('Road Trip');
+
+  const remote = await context.newPage();
+  await relay.attach(remote);
+  await remote.goto(REMOTE_PATH);
+  await expect(remote.getByTestId('remote-connection')).toHaveText('Connected');
+  await remote.getByTestId('remote-tab-playlists').click();
+  await expect(remote.getByTestId('playlist-row')).toHaveText(['Road Trip3 songs']);
+  await remote.getByTestId('playlist-row').click();
+
+  await remote.getByTestId('playlist-name').fill('Night Drive');
+  await remote.getByTestId('playlist-name').press('Enter');
+  await expect(page.getByTestId('playlist-name')).toHaveValue('Night Drive');
+
+  await remote.getByTestId('playlist-entry-menu').nth(1).click();
+  await remote.getByTestId('playlist-entry-change').click();
+  await remote.getByTestId('playlist-pick-result-found').click();
+  await expect(remote.getByTestId('playlist-entry-status').nth(1)).toContainText('Plays Bravo (Live)');
+  await expect(page.getByTestId('playlist-entry-status').nth(1)).toContainText('Plays Bravo (Live)');
+
+  await remote.getByTestId('playlist-entry-menu').first().click();
+  await remote.getByTestId('playlist-entry-remove').click();
+  await expect(remote.getByTestId('playlist-entry-title')).toHaveText(['Bravo', 'Charlie']);
+
+  relay.sendToHost({
+    kind: 'playlistRequest',
+    requestId: 99,
+    request: { kind: 'addTrack', id: 'p1', track: song('x', 'Never offered') },
+  });
+
+  await remote.getByTestId('playlist-entry-queue').last().click();
+  await expect.poll(() => hostQueueLength(page)).toBe(1);
+  await remote.getByTestId('playlist-queue-all').click();
+  await expect.poll(() => hostQueueLength(page)).toBe(3);
+  await remote.getByTestId('remote-tab-queue').click();
+  await expect(remote.getByTestId('remote-queue-item-title')).toHaveText(['Charlie', 'Bravo (Live)', 'Charlie']);
+  expect(calls).not.toContain('POST playlists/p1/entries');
+});
+
 type TrackMix = { id: string; role: string; volume: number; muted: boolean; effects: string[] };
 type MixWindow = {
   utai?: {

@@ -1,6 +1,11 @@
 import { z } from 'zod';
 
-const MAX_SEARCH_QUERY_CHARS = 200;
+export const MAX_SEARCH_QUERY_CHARS = 200;
+const MAX_NAME_CHARS = 200;
+const MAX_URL_CHARS = 2000;
+export const MAX_REMOTE_QUEUE_LENGTH = 100;
+
+const idSchema = z.string().max(100);
 
 const trackResultSchema = z.object({
   id: z.string(),
@@ -13,6 +18,43 @@ const trackResultSchema = z.object({
   sourceUrl: z.string(),
   uploaderTitled: z.boolean(),
 });
+
+const playlistSourceSchema = z.object({ service: z.enum(['spotify', 'youtube']), id: z.string(), url: z.string() });
+
+const playlistSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  source: playlistSourceSchema.nullable(),
+  songCount: z.number(),
+});
+
+const playlistSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  source: playlistSourceSchema.nullable(),
+  entries: z.array(
+    z.discriminatedUnion('status', [
+      z.object({ id: z.string(), status: z.literal('ready'), track: trackResultSchema, origin: trackResultSchema.nullable() }),
+      z.object({ id: z.string(), status: z.enum(['matching', 'unmatched']), track: z.null(), origin: trackResultSchema }),
+    ]),
+  ),
+});
+
+/** A host-side playlist call: tracks a remote adds must come from the host's own search. */
+const playlistRequestSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('list') }),
+  z.object({ kind: z.literal('get'), id: idSchema }),
+  z.object({ kind: z.literal('create'), name: z.string().max(MAX_NAME_CHARS) }),
+  z.object({ kind: z.literal('import'), url: z.string().max(MAX_URL_CHARS) }),
+  z.object({ kind: z.literal('rename'), id: idSchema, name: z.string().max(MAX_NAME_CHARS) }),
+  z.object({ kind: z.literal('delete'), id: idSchema }),
+  z.object({ kind: z.literal('sync'), id: idSchema }),
+  z.object({ kind: z.literal('addTrack'), id: idSchema, track: trackResultSchema }),
+  z.object({ kind: z.literal('removeEntry'), id: idSchema, entryId: idSchema }),
+  z.object({ kind: z.literal('replaceTrack'), id: idSchema, entryId: idSchema, track: trackResultSchema }),
+  z.object({ kind: z.literal('moveEntry'), id: idSchema, entryId: idSchema, index: z.number().int() }),
+]);
+export type PlaylistRequest = z.infer<typeof playlistRequestSchema>;
 
 const remoteQueueStatusSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('waiting') }),
@@ -84,12 +126,23 @@ export const remoteCommandSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('move'), id: z.string(), toIndex: z.number().int() }),
   z.object({ kind: z.literal('playNext'), id: z.string() }),
   z.object({ kind: z.literal('search'), requestId: z.number(), query: z.string().max(MAX_SEARCH_QUERY_CHARS) }),
+  z.object({ kind: z.literal('playlistRequest'), requestId: z.number(), request: playlistRequestSchema }),
+  /** Queues these songs of the host's playlist, in its order. */
+  z.object({
+    kind: z.literal('addFromPlaylist'),
+    playlistId: idSchema,
+    entryIds: z.array(idSchema).max(MAX_REMOTE_QUEUE_LENGTH),
+  }),
 ]);
 export type RemoteCommand = z.infer<typeof remoteCommandSchema>;
 
 export const hostReplySchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('searchResults'), requestId: z.number(), results: z.array(trackResultSchema) }),
   z.object({ kind: z.literal('searchError'), requestId: z.number(), message: z.string() }),
+  z.object({ kind: z.literal('playlists'), requestId: z.number(), playlists: z.array(playlistSummarySchema) }),
+  z.object({ kind: z.literal('playlist'), requestId: z.number(), playlist: playlistSchema }),
+  z.object({ kind: z.literal('playlistDeleted'), requestId: z.number() }),
+  z.object({ kind: z.literal('playlistError'), requestId: z.number(), message: z.string() }),
 ]);
 export type HostReply = z.infer<typeof hostReplySchema>;
 

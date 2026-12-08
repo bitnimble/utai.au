@@ -16,6 +16,7 @@ _SAME_WORD_RATIO = 0.8
 _COMBINING_DIACRITICS = re.compile("[̀-ͯ]")
 _WORD = re.compile(r"[^\W_]+")
 _OFFICIAL_MUSIC_VIDEO = "MUSIC_VIDEO_TYPE_OMV"
+_SONG_VIDEO_TYPE = "MUSIC_VIDEO_TYPE_ATV"
 _MUSIC_VIDEO_WORDS = {"video", "mv", "pv"}
 _OTHER_VERSION_WORDS = {
     "live", "cover", "remix", "karaoke", "instrumental", "acoustic", "reaction",
@@ -26,8 +27,8 @@ _OTHER_VERSION_WORDS = {
 
 def rank_by_query(results: list[TrackResult], query: str) -> list[TrackResult]:
     """Most query words found in the title + artists first; ties keep their order."""
-    words = _tokens(query)
-    return sorted(results, key=lambda t: -_matched_count(words, _tokens(f"{t.title} {t.artists}")))
+    words = tokens(query)
+    return sorted(results, key=lambda t: -matched_count(words, tokens(f"{t.title} {t.artists}")))
 
 
 def music_videos_first(songs: list[Any], videos: list[Any]) -> list[Any]:
@@ -51,19 +52,19 @@ def _is_music_video_of(row: Any, song: TrackResult) -> bool:
     # Same id = the song row itself, which keeps its catalogue metadata only if it stays first.
     if video is None or video.id == song.id:
         return False
-    words = _tokens(f"{video.title} {video.artists}")
-    song_words = _tokens(f"{song.title} {song.artists}")
+    words = tokens(f"{video.title} {video.artists}")
+    song_words = tokens(f"{song.title} {song.artists}")
     extra_words = set(words) - set(song_words)
     is_music_video = row.get("videoType") == _OFFICIAL_MUSIC_VIDEO or bool(_MUSIC_VIDEO_WORDS & extra_words)
     return (
         is_music_video
         and bool(song_words)
-        and _matched_count(song_words, words) == len(song_words)
+        and matched_count(song_words, words) == len(song_words)
         and not (_OTHER_VERSION_WORDS & extra_words)
     )
 
 
-def _matched_count(words: list[str], candidate: list[str]) -> int:
+def matched_count(words: list[str], candidate: list[str]) -> int:
     return sum(1 for w in words if any(_same_word(w, c) for c in candidate))
 
 
@@ -76,7 +77,7 @@ def _same_word(word: str, candidate: str) -> bool:
     return SequenceMatcher(None, word, candidate).ratio() >= _SAME_WORD_RATIO
 
 
-def _tokens(text: str) -> list[str]:
+def tokens(text: str) -> list[str]:
     folded = _COMBINING_DIACRITICS.sub("", unicodedata.normalize("NFKD", text))
     return _WORD.findall(unicodedata.normalize("NFC", folded).lower())
 
@@ -100,6 +101,14 @@ class YtMusicSearch:
         songs = self._yt.search(query, filter="songs")[:_RESULTS_PER_KIND]
         videos = self._yt.search(query, filter="videos")[:_RESULTS_PER_KIND]
         return normalize_results(music_videos_first(songs, videos))
+
+    async def playlist(self, playlist_id: str) -> tuple[str, list[TrackResult]]:
+        """A public playlist's title and tracks."""
+        return await asyncio.to_thread(self._playlist, playlist_id)
+
+    def _playlist(self, playlist_id: str) -> tuple[str, list[TrackResult]]:
+        playlist = self._yt.get_playlist(playlist_id, limit=None)
+        return str(playlist.get("title") or "YouTube playlist"), normalize_results(playlist.get("tracks") or [])
 
 
 def normalize_results(rows: list[dict[str, Any]]) -> list[TrackResult]:
@@ -137,5 +146,5 @@ def _normalize_one(row: Any) -> TrackResult | None:
         durationSec=float(duration) if isinstance(duration, int | float) else None,
         coverUrl=largest.get("url") if isinstance(largest.get("url"), str) else None,
         sourceUrl=f"https://music.youtube.com/watch?v={video_id}",
-        uploaderTitled=row.get("resultType") != "song",
+        uploaderTitled=row.get("resultType") != "song" and row.get("videoType") != _SONG_VIDEO_TYPE,
     )

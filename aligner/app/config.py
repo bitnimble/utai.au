@@ -150,6 +150,7 @@ class Settings(BaseSettings):
     # Facade-owned, NON-secret prefs (service priority order). Credentials
     # themselves live only in OnTheSpot's own config, never here.
     music_config_path: Path = Path("/config/music_config.json")
+    playlists_path: Path = Path("/config/playlists.json")
     # OnTheSpot's own config file (its account pool + credentials), shared with
     # the OnTheSpot container via a volume so the facade can read the account
     # list (service -> active-account index) and seed the anonymous YouTube Music

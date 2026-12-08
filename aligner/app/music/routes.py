@@ -7,7 +7,8 @@ lifespan shutdown.
 """
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Generator
+from contextlib import contextmanager
 from typing import Any
 
 import httpx
@@ -24,18 +25,31 @@ from .models import (
     AddAccountRequest,
     AddAccountResult,
     MusicConfig,
+    Playlist,
+    PlaylistsResponse,
+    PlaylistSummary,
     SearchResponse,
     ServicesResponse,
     SpotifyOAuthStart,
+    TrackResult,
 )
 from .onthespot_client import OnTheSpotClient
 from .ots_config import OtsConfigFile
+from .playlists import (
+    PlaylistImportError,
+    PlaylistNotFound,
+    Playlists,
+    PlaylistSourceUnavailable,
+    WebSourceReader,
+)
 from .spotify_oauth import SpotifyOAuthUnavailable
 from .youtube_music import YtMusicSearch
 
 router = APIRouter(prefix="/music", tags=["music"])
 
 _facade: MusicFacade | None = None
+_playlists: Playlists | None = None
+_youtube_music: YtMusicSearch | None = None
 fetch_jobs = FetchJobs()
 
 
@@ -44,13 +58,36 @@ def get_facade() -> MusicFacade:
     if _facade is None:
         client = OnTheSpotClient(settings.onthespot_base_url, settings.onthespot_timeout_sec)
         pool = OtsConfigFile(settings.onthespot_config_path)
-        _facade = MusicFacade(client, pool, settings.music_config_path, YtMusicSearch())
+        _facade = MusicFacade(client, pool, settings.music_config_path, _get_youtube_music())
     return _facade
 
 
+def get_playlists() -> Playlists:
+    global _playlists
+    if _playlists is None:
+        facade = get_facade()
+        _playlists = Playlists(
+            settings.playlists_path,
+            WebSourceReader(_get_youtube_music()),
+            facade.search,
+            lambda: {s.id for s in facade.services() if s.configured},
+        )
+    return _playlists
+
+
+def _get_youtube_music() -> YtMusicSearch:
+    global _youtube_music
+    if _youtube_music is None:
+        _youtube_music = YtMusicSearch()
+    return _youtube_music
+
+
 async def aclose_facade() -> None:
-    global _facade
+    global _facade, _playlists
     await fetch_jobs.aclose()
+    if _playlists is not None:
+        await _playlists.aclose()
+        _playlists = None
     if _facade is not None:
         await _facade.aclose()
         _facade = None
@@ -159,6 +196,107 @@ async def fetch_status(job_id: str) -> dict[str, Any]:
 async def cancel_fetch(job_id: str) -> dict[str, bool]:
     fetch_jobs.cancel(job_id)
     return {"ok": True}
+
+
+class PlaylistCreate(BaseModel):
+    name: str
+
+
+class PlaylistImport(BaseModel):
+    url: str
+
+
+class PlaylistRename(BaseModel):
+    name: str
+
+
+class PlaylistTrack(BaseModel):
+    track: TrackResult
+
+
+class PlaylistMove(BaseModel):
+    index: int
+
+
+@contextmanager
+def _playlist_errors() -> Generator[None]:
+    try:
+        yield
+    except PlaylistNotFound as exc:
+        raise HTTPException(status_code=404, detail="No such playlist or song.") from exc
+    except PlaylistImportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PlaylistSourceUnavailable as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.get("/playlists", response_model=PlaylistsResponse)
+async def list_playlists() -> PlaylistsResponse:
+    return PlaylistsResponse(
+        playlists=[
+            PlaylistSummary(id=p.id, name=p.name, source=p.source, songCount=len(p.entries))
+            for p in get_playlists().all()
+        ]
+    )
+
+
+@router.post("/playlists", response_model=Playlist)
+async def create_playlist(req: PlaylistCreate) -> Playlist:
+    return await get_playlists().create(req.name)
+
+
+@router.post("/playlists/import", response_model=Playlist)
+async def import_playlist(req: PlaylistImport) -> Playlist:
+    with _playlist_errors():
+        return await get_playlists().import_url(req.url)
+
+
+@router.get("/playlists/{playlist_id}", response_model=Playlist)
+async def get_playlist(playlist_id: str) -> Playlist:
+    with _playlist_errors():
+        return get_playlists().get(playlist_id)
+
+
+@router.patch("/playlists/{playlist_id}", response_model=Playlist)
+async def rename_playlist(playlist_id: str, req: PlaylistRename) -> Playlist:
+    with _playlist_errors():
+        return await get_playlists().rename(playlist_id, req.name)
+
+
+@router.delete("/playlists/{playlist_id}")
+async def delete_playlist(playlist_id: str) -> dict[str, bool]:
+    await get_playlists().delete(playlist_id)
+    return {"ok": True}
+
+
+@router.post("/playlists/{playlist_id}/sync", response_model=Playlist)
+async def sync_playlist(playlist_id: str) -> Playlist:
+    with _playlist_errors():
+        return await get_playlists().sync(playlist_id)
+
+
+@router.post("/playlists/{playlist_id}/entries", response_model=Playlist)
+async def add_playlist_entry(playlist_id: str, req: PlaylistTrack) -> Playlist:
+    with _playlist_errors():
+        return await get_playlists().add_track(playlist_id, req.track)
+
+
+@router.delete("/playlists/{playlist_id}/entries/{entry_id}", response_model=Playlist)
+async def remove_playlist_entry(playlist_id: str, entry_id: str) -> Playlist:
+    with _playlist_errors():
+        return await get_playlists().remove_entry(playlist_id, entry_id)
+
+
+@router.put("/playlists/{playlist_id}/entries/{entry_id}/track", response_model=Playlist)
+async def replace_playlist_track(playlist_id: str, entry_id: str, req: PlaylistTrack) -> Playlist:
+    with _playlist_errors():
+        return await get_playlists().replace_track(playlist_id, entry_id, req.track)
+
+
+@router.post("/playlists/{playlist_id}/entries/{entry_id}/move", response_model=Playlist)
+async def move_playlist_entry(playlist_id: str, entry_id: str, req: PlaylistMove) -> Playlist:
+    with _playlist_errors():
+        return await get_playlists().move_entry(playlist_id, entry_id, req.index)
 
 
 @router.get("/songs/{song_id}/download")

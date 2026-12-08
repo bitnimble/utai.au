@@ -7,6 +7,9 @@ import type { KaraokePresenter } from 'src/karaoke/karaoke_presenter';
 import type { SongStore } from 'src/karaoke/song_store';
 import { sessionLane } from 'src/net/backend_fetch';
 import type { TrackResult } from 'src/net/music_source_client';
+import { type Playlist, readyEntries } from 'src/net/playlists_client';
+import type { PlaylistsApi, PlaylistsPresenter } from 'src/playlists/playlists_presenter';
+import type { QueueSource } from 'src/queue/prepare_song';
 import type { QueuePresenter } from 'src/queue/queue_presenter';
 import type { PlayedSong, QueueItem, QueueStore } from 'src/queue/queue_store';
 import type { AppSettingsPresenter } from 'src/settings/app_settings_presenter';
@@ -18,6 +21,8 @@ import {
   type HostReply,
   type HostState,
   hostStateSchema,
+  MAX_REMOTE_QUEUE_LENGTH,
+  type PlaylistRequest,
   type RelayFrame,
   type RemoteCommand,
   remoteCommandSchema,
@@ -32,7 +37,7 @@ type Transport = Pick<PlaybackEngine, 'state' | 'currentTime' | 'speed' | 'pause
 
 export type SessionHostDeps = {
   queue: QueueStore;
-  queuePresenter: Pick<QueuePresenter, 'add' | 'remove' | 'move' | 'playNext' | 'skip' | 'restoreHistory'>;
+  queuePresenter: Pick<QueuePresenter, 'add' | 'addAll' | 'remove' | 'move' | 'playNext' | 'skip' | 'restoreHistory'>;
   song: SongStore;
   karaoke: Pick<KaraokePresenter, 'play' | 'pause' | 'seek' | 'setTrackVolume' | 'setTrackMuted' | 'setSpeed'>;
   transport: Transport;
@@ -41,11 +46,12 @@ export type SessionHostDeps = {
   appSettings: Pick<AppSettingsStore, 'vocalSurroundReverb'>;
   appSettingsPresenter: Pick<AppSettingsPresenter, 'setVocalSurroundReverb'>;
   searchTracks: SearchTracks;
+  playlists: Omit<PlaylistsApi, 'search'>;
+  playlistsPresenter: Pick<PlaylistsPresenter, 'adopt' | 'forget'>;
 };
 
 const POSITION_PUBLISH_MS = 1000;
-const MAX_REMOTE_QUEUE_LENGTH = 100;
-const MAX_CONCURRENT_SEARCHES = 3;
+const MAX_CONCURRENT_LOOKUPS = 3;
 const MAX_OFFERED_TRACKS = 500;
 
 export class SessionHostPresenter {
@@ -53,7 +59,7 @@ export class SessionHostPresenter {
   private restored = false;
   private disposed = false;
   private replacedSinceOpen = false;
-  private searches = 0;
+  private lookups = 0;
   /** Search results sent to remotes, keyed by `sourceUrl`: with played songs, the only tracks a remote may add. */
   private readonly offered = new Map<string, TrackResult>();
   private disposers: Array<() => void> = [];
@@ -64,7 +70,7 @@ export class SessionHostPresenter {
   ) {
     makeAutoObservable<
       this,
-      'store' | 'deps' | 'socket' | 'restored' | 'disposed' | 'replacedSinceOpen' | 'searches' | 'offered' | 'disposers'
+      'store' | 'deps' | 'socket' | 'restored' | 'disposed' | 'replacedSinceOpen' | 'lookups' | 'offered' | 'disposers'
     >(this, {
       store: false,
       deps: false,
@@ -72,7 +78,7 @@ export class SessionHostPresenter {
       restored: false,
       disposed: false,
       replacedSinceOpen: false,
-      searches: false,
+      lookups: false,
       offered: false,
       disposers: false,
     });
@@ -250,24 +256,112 @@ export class SessionHostPresenter {
       case 'search':
         void this.search(command.query, command.requestId, from);
         return;
+      case 'playlistRequest':
+        void this.playlistRequest(command.request, command.requestId, from);
+        return;
+      case 'addFromPlaylist':
+        void this.addFromPlaylist(command.playlistId, command.entryIds);
+        return;
     }
   }
 
-  private async search(query: string, requestId: number, to: string): Promise<void> {
-    if (this.searches >= MAX_CONCURRENT_SEARCHES) {
-      this.reply(to, { kind: 'searchError', requestId, message: 'The host is busy searching. Try again.' });
+  private search(query: string, requestId: number, to: string): Promise<void> {
+    return this.lookup(
+      to,
+      async () => {
+        const results = await this.deps.searchTracks(query);
+        this.offer(results);
+        return { kind: 'searchResults', requestId, results };
+      },
+      (message) => ({ kind: 'searchError', requestId, message }),
+    );
+  }
+
+  private playlistRequest(request: PlaylistRequest, requestId: number, to: string): Promise<void> {
+    return this.lookup(
+      to,
+      () => this.runPlaylistRequest(request, requestId),
+      (message) => ({ kind: 'playlistError', requestId, message }),
+    );
+  }
+
+  private async runPlaylistRequest(request: PlaylistRequest, requestId: number): Promise<HostReply> {
+    const { playlists: api, playlistsPresenter } = this.deps;
+    const changed = (playlist: Playlist): HostReply => {
+      playlistsPresenter.adopt(playlist);
+      return { kind: 'playlist', requestId, playlist };
+    };
+    switch (request.kind) {
+      case 'list':
+        return { kind: 'playlists', requestId, playlists: await api.list() };
+      case 'get':
+        return { kind: 'playlist', requestId, playlist: await api.get(request.id) };
+      case 'create':
+        return changed(await api.create(request.name));
+      case 'import':
+        return changed(await api.importUrl(request.url));
+      case 'rename':
+        return changed(await api.rename(request.id, request.name));
+      case 'delete':
+        await api.delete(request.id);
+        playlistsPresenter.forget(request.id);
+        return { kind: 'playlistDeleted', requestId };
+      case 'sync':
+        return changed(await api.sync(request.id));
+      case 'addTrack':
+        return changed(await api.addTrack(request.id, this.offeredTrack(request.track)));
+      case 'removeEntry':
+        return changed(await api.removeEntry(request.id, request.entryId));
+      case 'replaceTrack':
+        return changed(await api.replaceTrack(request.id, request.entryId, this.offeredTrack(request.track)));
+      case 'moveEntry':
+        return changed(await api.moveEntry(request.id, request.entryId, request.index));
+    }
+  }
+
+  private offeredTrack({ sourceUrl }: TrackResult): TrackResult {
+    const track = this.offered.get(sourceUrl);
+    if (track == null) throw new Error("Pick a song from the host's search.");
+    return track;
+  }
+
+  private async addFromPlaylist(playlistId: string, entryIds: string[]): Promise<void> {
+    if (this.lookups >= MAX_CONCURRENT_LOOKUPS) return;
+    this.lookups++;
+    let playlist: Playlist;
+    try {
+      playlist = await this.deps.playlists.get(playlistId);
+    } catch {
+      return;
+    } finally {
+      this.lookups--;
+    }
+    const wanted = new Set(entryIds);
+    const room = MAX_REMOTE_QUEUE_LENGTH - this.deps.queue.items.length;
+    const sources = readyEntries(playlist)
+      .filter((e) => wanted.has(e.id))
+      .slice(0, Math.max(0, room))
+      .map(({ track }): QueueSource => ({ kind: 'streaming', track }));
+    if (sources.length > 0) this.deps.queuePresenter.addAll(sources);
+  }
+
+  private async lookup(
+    to: string,
+    run: () => Promise<HostReply>,
+    failure: (message: string) => HostReply,
+  ): Promise<void> {
+    if (this.lookups >= MAX_CONCURRENT_LOOKUPS) {
+      this.reply(to, failure('The host is busy. Try again.'));
       return;
     }
-    this.searches++;
+    this.lookups++;
     let reply: HostReply;
     try {
-      const results = await this.deps.searchTracks(query);
-      this.offer(results);
-      reply = { kind: 'searchResults', requestId, results };
+      reply = await run();
     } catch (err) {
-      reply = { kind: 'searchError', requestId, message: err instanceof Error ? err.message : String(err) };
+      reply = failure(err instanceof Error ? err.message : String(err));
     } finally {
-      this.searches--;
+      this.lookups--;
     }
     this.reply(to, reply);
   }

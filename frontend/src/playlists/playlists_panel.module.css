@@ -1,0 +1,221 @@
+.panel {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.form {
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+    padding: 14px 16px;
+}
+
+.field {
+    composes: field from '../ui/form/form.module.css';
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.primaryButton,
+.secondaryButton {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: var(--radius-sm);
+}
+
+.primaryButton {
+    composes: primary from '../ui/button/button.module.css';
+}
+
+.secondaryButton {
+    composes: secondary from '../ui/button/button.module.css';
+}
+
+.iconButton {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--color-text-secondary);
+    cursor: pointer;
+}
+
+.iconButton:hover:not(:disabled) {
+    background: var(--color-bg-hover);
+    color: var(--color-text-strong);
+}
+
+.iconButton:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+@media (pointer: coarse) {
+    .iconButton {
+        width: 40px;
+        height: 40px;
+    }
+}
+
+.list {
+    flex: 1 1 auto;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    overflow-y: auto;
+    list-style: none;
+    border-top: 1px solid var(--color-border);
+}
+
+.row {
+    composes: reset from '../ui/button/button.module.css';
+    width: 100%;
+    display: flex;
+    align-items: center;
+    padding: 10px 16px;
+    border: 0;
+    border-bottom: 1px solid var(--color-border-soft);
+    background: transparent;
+    text-align: left;
+    color: var(--color-text-strong);
+}
+
+.row:hover {
+    background: var(--color-bg-neutral);
+}
+
+.rowText {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+}
+
+.title {
+    composes: heading from '../typography.module.css';
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.secondary {
+    composes: bodySm from '../typography.module.css';
+    color: var(--color-text-muted-alt);
+}
+
+.empty {
+    composes: bodySm from '../typography.module.css';
+    margin: 0;
+    padding: 24px 16px;
+    color: var(--color-text-muted-alt);
+}
+
+.footer {
+    display: flex;
+    justify-content: flex-end;
+    padding: 10px 16px;
+    border-top: 1px solid var(--color-border);
+    background: var(--color-bg-cream);
+}
+
+.detailHeader {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 8px 6px;
+}
+
+.nameField {
+    composes: field from '../ui/form/form.module.css';
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 4px 16px 12px;
+}
+
+.entry {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 8px 8px 8px 16px;
+    border-bottom: 1px solid var(--color-border-soft);
+}
+
+.entry:hover {
+    background: var(--color-bg-neutral);
+}
+
+.entryTitle,
+.entryArtist,
+.status {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.entryTitle {
+    composes: bodyMd from '../typography.module.css';
+    color: var(--color-text);
+}
+
+.entryArtist {
+    composes: bodySm from '../typography.module.css';
+    color: var(--color-text-secondary);
+}
+
+.status {
+    composes: bodySm from '../typography.module.css';
+    color: var(--color-text-muted-alt);
+}
+
+.statusSpinner {
+    margin-right: 6px;
+    vertical-align: -1px;
+}
+
+.statusFailed {
+    color: var(--color-error);
+}
+
+.pickResult {
+    composes: resultItem from '../music_source/music_search_panel.module.css';
+}
+
+.pickResult:hover {
+    background: var(--color-bg-cream);
+}
+
+.placeholder {
+    composes: bodyMd from '../typography.module.css';
+    min-height: 160px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    border-top: 1px solid var(--color-border);
+    text-align: center;
+    color: var(--color-text-muted-alt);
+}
+
+.menuLabel {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}

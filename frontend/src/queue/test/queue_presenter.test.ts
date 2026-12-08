@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { makeAutoObservable } from 'mobx';
+import { makeAutoObservable, observable, runInAction } from 'mobx';
 import type { PlayerState } from 'src/editing/playback/playback_engine';
 import type { PreparedSong } from 'src/karaoke/song_bundle';
 import type { JobAudio } from 'src/net/job_audio';
@@ -72,8 +72,8 @@ type Harness = {
 };
 
 /** Songs named `silent*` prepare with no audio, so they can't start playing. */
-function setup(): Harness {
-  const store = new QueueStore();
+function setup(settings = observable({ downloadAhead: 5 })): Harness {
+  const store = new QueueStore(settings);
   const transport = new FakeTransport();
   const loaded: string[] = [];
   const pending: Pending[] = [];
@@ -455,6 +455,42 @@ describe('QueuePresenter', () => {
     presenter.add({ kind: 'streaming', track: track('b') });
     presenter.add({ kind: 'streaming', track: track('c') });
     expect(pending.map((p) => p.name)).toEqual(['preparing']);
+    expect(downloading.map((d) => d.track.id)).toEqual(['b', 'c']);
+  });
+
+  test('only songs within the download-ahead limit download and prepare; the rest follow as it moves', async () => {
+    const settings = observable({ downloadAhead: 2 });
+    const { presenter, store, pending, downloading } = setup(settings);
+    presenter.addAll(['a', 'b', 'c', 'd'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
+    expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b']);
+    expect(pending.map((p) => p.name)).toEqual(['a']);
+
+    presenter.remove(store.items[0].id);
+    pending[0].reject(new DOMException('aborted', 'AbortError'));
+    await flush();
+    expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b', 'c']);
+    expect(pending.map((p) => p.name)).toEqual(['a', 'b']);
+
+    runInAction(() => {
+      settings.downloadAhead = 3;
+    });
+    expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  test('a failed song gives up its place in the download-ahead limit', async () => {
+    const { presenter, store, pending, downloading } = setup(observable({ downloadAhead: 1 }));
+    presenter.addAll(['a', 'b'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
+    expect(downloading.map((d) => d.track.id)).toEqual(['a']);
+    pending[0].reject(new Error('nope'));
+    await flush();
+    expect(store.items[0].status.kind).toBe('failed');
+    expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b']);
+  });
+
+  test('adding several songs queues each in order and starts each download', () => {
+    const { presenter, store, downloading } = setup();
+    presenter.addAll([track('b'), track('c')].map((t): QueueSource => ({ kind: 'streaming', track: t })));
+    expect(store.items.map((i) => i.title)).toEqual(['b', 'c']);
     expect(downloading.map((d) => d.track.id)).toEqual(['b', 'c']);
   });
 

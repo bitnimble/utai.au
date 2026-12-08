@@ -94,6 +94,22 @@ import { QueuePresenterContext, QueueStoreContext } from 'src/queue/queue_contex
 import { QueueButtons, QueueLoadingScreen, QueueSidebar } from 'src/queue/queue_view';
 import { NowPlayingBanner } from 'src/queue/now_playing_banner';
 import { downloadTrack, searchTracks } from 'src/net/music_source_client';
+import {
+  addPlaylistTrack,
+  createPlaylist,
+  deletePlaylist,
+  getPlaylist,
+  importPlaylist,
+  listPlaylists,
+  movePlaylistEntry,
+  removePlaylistEntry,
+  renamePlaylist,
+  replacePlaylistTrack,
+  syncPlaylist,
+} from 'src/net/playlists_client';
+import { PlaylistsPresenterContext, PlaylistsStoreContext } from 'src/playlists/playlists_contexts';
+import { type PlaylistsApi, PlaylistsPresenter } from 'src/playlists/playlists_presenter';
+import { PlaylistsStore } from 'src/playlists/playlists_store';
 import { BackendStartingScreen } from 'src/session/backend_starting_screen';
 import type { HostSession } from 'src/session/session_client';
 import { SessionHostPresenterContext, SessionHostStoreContext } from 'src/session/session_host_contexts';
@@ -136,6 +152,8 @@ type Session = {
   queuePresenter: QueuePresenter;
   musicSource: MusicSourceStore;
   musicPresenter: MusicSourcePresenter;
+  playlists: PlaylistsStore;
+  playlistsPresenter: PlaylistsPresenter;
   audioDevice: AudioDeviceStore;
   audioDevicePresenter: AudioDevicePresenter;
   scoring: ScoringStore;
@@ -149,6 +167,21 @@ type Session = {
 };
 
 type SessionHost = { sessionHost: SessionHostStore; sessionHostPresenter: SessionHostPresenter };
+
+const PLAYLISTS_API: PlaylistsApi = {
+  list: listPlaylists,
+  get: getPlaylist,
+  create: createPlaylist,
+  importUrl: importPlaylist,
+  rename: renamePlaylist,
+  delete: deletePlaylist,
+  sync: syncPlaylist,
+  addTrack: addPlaylistTrack,
+  removeEntry: removePlaylistEntry,
+  replaceTrack: replacePlaylistTrack,
+  moveEntry: movePlaylistEntry,
+  search: searchTracks,
+};
 
 function buildSession(): Session {
   const song = new SongStore();
@@ -164,11 +197,15 @@ function buildSession(): Session {
   const videoPresenter = new VideoPresenter(videoStore);
   const skipSegmentsPresenter = new SkipSegmentsPresenter(skipSegments, videoStore, playbackEngine, appSettingsStore);
   const songIo = new SongIoPresenter(song, presenter, lyricsPresenter, beats, videoPresenter, skipSegmentsPresenter);
-  const queue = new QueueStore();
+  const queue = new QueueStore(appSettingsStore);
   const queuePresenter = new QueuePresenter(queue, songIo, playbackEngine, prepareSong, identifyTrack, downloadTrack);
   const musicSource = new MusicSourceStore();
   const musicPresenter = new MusicSourcePresenter(musicSource, (track) =>
     queuePresenter.add({ kind: 'streaming', track }),
+  );
+  const playlists = new PlaylistsStore();
+  const playlistsPresenter = new PlaylistsPresenter(playlists, PLAYLISTS_API, (_playlist, entries) =>
+    queuePresenter.addAll(entries.map(({ track }) => ({ kind: 'streaming', track }))),
   );
   const audioDevice = new AudioDeviceStore();
   const audioBackend = nativeAudioOutput
@@ -202,6 +239,8 @@ function buildSession(): Session {
     queuePresenter,
     musicSource,
     musicPresenter,
+    playlists,
+    playlistsPresenter,
     audioDevice,
     audioDevicePresenter,
     scoring,
@@ -228,6 +267,8 @@ function buildSessionHost(hostSession: HostSession, session: Session): SessionHo
     appSettings: appSettingsStore,
     appSettingsPresenter,
     searchTracks,
+    playlists: PLAYLISTS_API,
+    playlistsPresenter: session.playlistsPresenter,
   });
   return { sessionHost, sessionHostPresenter };
 }
@@ -250,6 +291,8 @@ export const KaraokePage = observer(function KaraokePage({ hostSession }: { host
     queuePresenter,
     musicSource,
     musicPresenter,
+    playlists,
+    playlistsPresenter,
     audioDevice,
     audioDevicePresenter,
     scoring,
@@ -305,6 +348,11 @@ export const KaraokePage = observer(function KaraokePage({ hostSession }: { host
     queuePresenter.init();
     return () => queuePresenter.dispose();
   }, [queuePresenter]);
+
+  React.useEffect(() => {
+    playlistsPresenter.init();
+    return () => playlistsPresenter.dispose();
+  }, [playlistsPresenter]);
 
   React.useEffect(() => {
     sessionHostPresenter?.start();
@@ -368,6 +416,8 @@ export const KaraokePage = observer(function KaraokePage({ hostSession }: { host
       queuePresenter,
       musicSource,
       musicPresenter,
+      playlists,
+      playlistsPresenter,
       audioDevice,
       audioDevicePresenter,
       scoring,
@@ -398,6 +448,8 @@ export const KaraokePage = observer(function KaraokePage({ hostSession }: { host
     queuePresenter,
     musicSource,
     musicPresenter,
+    playlists,
+    playlistsPresenter,
     audioDevice,
     audioDevicePresenter,
     scoring,
@@ -417,6 +469,8 @@ export const KaraokePage = observer(function KaraokePage({ hostSession }: { host
     <KaraokePresenterContext.Provider value={presenter}>
       <MusicSourceStoreContext.Provider value={musicSource}>
       <MusicSourcePresenterContext.Provider value={musicPresenter}>
+      <PlaylistsStoreContext.Provider value={playlists}>
+      <PlaylistsPresenterContext.Provider value={playlistsPresenter}>
       <AudioDeviceStoreContext.Provider value={audioDevice}>
       <AudioDevicePresenterContext.Provider value={audioDevicePresenter}>
       <ScoringStoreContext.Provider value={scoring}>
@@ -490,6 +544,8 @@ export const KaraokePage = observer(function KaraokePage({ hostSession }: { host
       </ScoringStoreContext.Provider>
       </AudioDevicePresenterContext.Provider>
       </AudioDeviceStoreContext.Provider>
+      </PlaylistsPresenterContext.Provider>
+      </PlaylistsStoreContext.Provider>
       </MusicSourcePresenterContext.Provider>
       </MusicSourceStoreContext.Provider>
     </KaraokePresenterContext.Provider>

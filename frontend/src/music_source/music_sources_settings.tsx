@@ -2,6 +2,8 @@ import { ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import React from 'react';
 import type { ServiceInfo } from 'src/net/music_source_client';
+import { appSettingsPresenter, appSettingsStore } from 'src/settings/app_settings_presenter';
+import { MAX_DOWNLOAD_AHEAD, MIN_DOWNLOAD_AHEAD } from 'src/settings/app_settings_store';
 import { Checkbox } from 'src/ui/checkbox/checkbox';
 import { MusicSourcePresenterContext, MusicSourceStoreContext } from './music_source_contexts';
 import type { MusicSourcePresenter } from './music_source_presenter';
@@ -44,7 +46,34 @@ export const MusicSourcesSettings = observer(function MusicSourcesSettings() {
           ))}
         </ul>
       )}
+      <DownloadAheadOption />
     </div>
+  );
+});
+
+const DownloadAheadOption = observer(function DownloadAheadOption() {
+  const count = appSettingsStore.downloadAhead;
+  return (
+    <label className={styles.downloadAhead}>
+      Download and prepare up to
+      <input
+        key={count}
+        type="number"
+        className={styles.countField}
+        min={MIN_DOWNLOAD_AHEAD}
+        max={MAX_DOWNLOAD_AHEAD}
+        defaultValue={count}
+        onBlur={(e) => {
+          appSettingsPresenter.setDownloadAhead(e.target.valueAsNumber);
+          e.target.value = String(appSettingsStore.downloadAhead);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur();
+        }}
+        data-testid="music-download-ahead"
+      />
+      queued songs ahead
+    </label>
   );
 });
 

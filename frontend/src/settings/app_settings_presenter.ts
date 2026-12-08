@@ -2,7 +2,9 @@ import { autorun, makeAutoObservable } from 'mobx';
 import {
   AppSettingsStore,
   AutoscrollMode,
+  MAX_DOWNLOAD_AHEAD,
   MAX_LYRIC_FONT_SIZE_PX,
+  MIN_DOWNLOAD_AHEAD,
   MIN_LYRIC_FONT_SIZE_PX,
   ViewMode,
 } from './app_settings_store';
@@ -44,6 +46,7 @@ export class AppSettingsPresenter {
         normalizeVolume: this.settings.normalizeVolume,
         autoSkipNonMusic: this.settings.autoSkipNonMusic,
         videoEffect: this.settings.videoEffect,
+        downloadAhead: this.settings.downloadAhead,
       });
       try {
         localStorage.setItem(STORAGE_KEY, snapshot);
@@ -132,6 +135,11 @@ export class AppSettingsPresenter {
     this.settings.videoEffect = effect;
   }
 
+  setDownloadAhead(count: number): void {
+    if (!Number.isFinite(count)) return;
+    this.settings.downloadAhead = Math.max(MIN_DOWNLOAD_AHEAD, Math.min(MAX_DOWNLOAD_AHEAD, Math.round(count)));
+  }
+
   setLyricsFontSize(px: number): void {
     this.settings.lyricsFontSizePx = Math.max(
       MIN_LYRIC_FONT_SIZE_PX,
@@ -207,6 +215,9 @@ export class AppSettingsPresenter {
       const videoEffect = VIDEO_EFFECTS.find((effect) => effect === obj.videoEffect);
       if (videoEffect != null) {
         this.settings.videoEffect = videoEffect;
+      }
+      if (typeof obj.downloadAhead === 'number') {
+        this.setDownloadAhead(obj.downloadAhead);
       }
     } catch {
       // corrupt JSON; keep defaults

@@ -159,7 +159,8 @@ async fn start(
         .env("ONTHESPOT_BASE_URL", format!("http://127.0.0.1:{}", ports.onthespot))
         .env("ONTHESPOT_PUBLIC_PORT", ports.onthespot.to_string())
         .env("ONTHESPOT_CONFIG_PATH", ots_dir.join("otsconfig.json"))
-        .env("MUSIC_CONFIG_PATH", ots_dir.join("music_config.json"));
+        .env("MUSIC_CONFIG_PATH", ots_dir.join("music_config.json"))
+        .env("PLAYLISTS_PATH", root.join("playlists.json"));
     if let Some(port) = session_port {
         // Phones join through the session gateway, at whatever LAN address the machine has then.
         api.env("PUBLIC_URL", format!("http://{{lan_ip}}:{port}"));

@@ -181,9 +181,10 @@ const SERVICE_LABELS: Record<string, string> = {
   apple_music: 'Apple Music',
   soundcloud: 'SoundCloud',
   youtube_music: 'YouTube Music',
+  youtube: 'YouTube',
 };
 
-function serviceLabel(id: string): string {
+export function serviceLabel(id: string): string {
   return SERVICE_LABELS[id] ?? id;
 }
 

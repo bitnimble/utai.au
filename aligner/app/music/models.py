@@ -96,6 +96,49 @@ class SpotifyOAuthStart(BaseModel):
     authUrl: str
 
 
+class PlaylistSource(BaseModel):
+    service: Literal["spotify", "youtube"]
+    id: str
+    url: str
+
+
+EntryStatus = Literal["ready", "matching", "unmatched"]
+
+
+class PlaylistEntry(BaseModel):
+    id: str
+    # What plays. Set iff `status` is "ready".
+    track: TrackResult | None = None
+    # The source playlist's own track (its `id` keys sync); None for a song added here.
+    origin: TrackResult | None = None
+    status: EntryStatus = "ready"
+
+
+class Playlist(BaseModel):
+    id: str
+    name: str
+    source: PlaylistSource | None = None
+    entries: list[PlaylistEntry] = Field(default_factory=list)
+    # The source's track ids as of the last import / sync: one that's still there
+    # but missing here was removed here, so a sync doesn't bring it back.
+    syncedIds: list[str] = Field(default_factory=list)
+
+
+class PlaylistsFile(BaseModel):
+    playlists: list[Playlist] = Field(default_factory=list)
+
+
+class PlaylistSummary(BaseModel):
+    id: str
+    name: str
+    source: PlaylistSource | None = None
+    songCount: int
+
+
+class PlaylistsResponse(BaseModel):
+    playlists: list[PlaylistSummary]
+
+
 class AudioRef(BaseModel):
     # Path relative to the frontend's apiBase (`<origin>/api`), e.g.
     # "music/songs/<song_id>/download"; the frontend GETs `${apiBase}/${path}`

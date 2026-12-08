@@ -85,7 +85,7 @@ export type ConfigPatch = {
   includeYoutubeSearch?: boolean;
 };
 
-function musicUrl(path: string): string {
+export function musicUrl(path: string): string {
   return `${appSettingsStore.apiBase}/music/${path}`;
 }
 
@@ -275,7 +275,7 @@ function parseConfig(raw: unknown): MusicConfig {
   return { priority, includeYoutubeSearch: r.includeYoutubeSearch === true };
 }
 
-function parseTrack(raw: unknown): TrackResult | undefined {
+export function parseTrack(raw: unknown): TrackResult | undefined {
   if (raw == null || typeof raw !== 'object') return undefined;
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== 'string' || typeof r.sourceUrl !== 'string') return undefined;
@@ -302,6 +302,6 @@ function isAuthKind(value: unknown): value is AuthKind {
   );
 }
 
-function isPresent<T>(value: T | undefined): value is T {
+export function isPresent<T>(value: T | undefined): value is T {
   return value !== undefined;
 }

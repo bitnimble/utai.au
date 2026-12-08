@@ -19,6 +19,10 @@ import { observer } from 'mobx-react-lite';
 import React from 'react';
 import { MAX_SPEED, MIN_SPEED, SPEED_STEP } from 'src/editing/playback/playback_engine';
 import { formatDuration, ResultSummary } from 'src/music_source/music_search_panel';
+import { PlaylistsPresenterContext, PlaylistsStoreContext } from 'src/playlists/playlists_contexts';
+import { PlaylistsPanel } from 'src/playlists/playlists_panel';
+import { PlaylistsPresenter } from 'src/playlists/playlists_presenter';
+import { PlaylistsStore } from 'src/playlists/playlists_store';
 import { statusLabel } from 'src/queue/queue_view';
 import { ThemeToggle } from 'src/settings/theme_toggle';
 import { Checkbox } from 'src/ui/checkbox/checkbox';
@@ -28,6 +32,7 @@ import { Spinner } from 'src/ui/spinner/spinner';
 import { Tabs, type TabOption } from 'src/ui/tabs/tabs';
 import { ToastContainer } from 'src/ui/toasts/toast_container';
 import { JoinDetails, joinStyles } from '../join_details';
+import { hostPlaylistsApi } from './host_playlists_api';
 import { RemotePresenter } from './remote_presenter';
 import { RemoteStore, type RemoteTab, trackDrag } from './remote_store';
 import styles from './remote_page.module.css';
@@ -35,14 +40,30 @@ import styles from './remote_page.module.css';
 type Props = { store: RemoteStore; presenter: RemotePresenter };
 
 export const RemotePage = observer(function RemotePage({ sessionId, apiBase }: { sessionId: string; apiBase: string }) {
-  const [{ store, presenter }] = React.useState(() => {
+  const [{ store, presenter, playlists, playlistsPresenter }] = React.useState(() => {
     const store = new RemoteStore(sessionId, window.location.origin);
-    return { store, presenter: new RemotePresenter(store, apiBase) };
+    const presenter = new RemotePresenter(store, apiBase);
+    const playlists = new PlaylistsStore();
+    const playlistsPresenter = new PlaylistsPresenter(
+      playlists,
+      hostPlaylistsApi((command, opts) => presenter.request(command, opts)),
+      (playlist, entries) =>
+        presenter.addFromPlaylist(
+          playlist.id,
+          entries.map((e) => e.id),
+          entries.length === 1 ? entries[0].track.title : `${entries.length} songs`,
+        ),
+    );
+    return { store, presenter, playlists, playlistsPresenter };
   });
   React.useEffect(() => {
     presenter.start();
     return () => presenter.dispose();
   }, [presenter]);
+  React.useEffect(() => {
+    playlistsPresenter.init();
+    return () => playlistsPresenter.dispose();
+  }, [playlistsPresenter]);
 
   if (store.status === 'missing') {
     return (
@@ -79,7 +100,11 @@ export const RemotePage = observer(function RemotePage({ sessionId, apiBase }: {
       <div className={styles.tabs}>
         <Tabs options={TABS} value={store.tab} onChange={(tab) => presenter.setTab(tab)} ariaLabel="Remote" />
       </div>
-      <RemoteTabPanel store={store} presenter={presenter} />
+      <PlaylistsStoreContext.Provider value={playlists}>
+        <PlaylistsPresenterContext.Provider value={playlistsPresenter}>
+          <RemoteTabPanel store={store} presenter={presenter} />
+        </PlaylistsPresenterContext.Provider>
+      </PlaylistsStoreContext.Provider>
       <ToastContainer />
     </div>
   );
@@ -88,6 +113,7 @@ export const RemotePage = observer(function RemotePage({ sessionId, apiBase }: {
 const TABS: ReadonlyArray<TabOption<RemoteTab>> = [
   { value: 'queue', label: 'Queue', testId: 'remote-tab-queue' },
   { value: 'search', label: 'Search', testId: 'remote-tab-search' },
+  { value: 'playlists', label: 'Playlists', testId: 'remote-tab-playlists' },
   { value: 'history', label: 'History', testId: 'remote-tab-history' },
   { value: 'audio', label: 'Audio', testId: 'remote-tab-audio' },
 ];
@@ -110,6 +136,8 @@ const RemoteTabPanel = observer(function RemoteTabPanel({ store, presenter }: Pr
       return <RemoteQueue store={store} presenter={presenter} />;
     case 'search':
       return <RemoteSearch store={store} presenter={presenter} />;
+    case 'playlists':
+      return <PlaylistsPanel />;
     case 'history':
       return <RemoteHistory store={store} presenter={presenter} />;
     case 'audio':
