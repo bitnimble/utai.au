@@ -176,21 +176,23 @@ test('remote: searches through the host, queues, removes, drives playback, and s
   await expect.poll(() => hostQueueLength(page)).toBe(1);
 });
 
+const song = (id: string, title: string): Record<string, unknown> => ({
+  id,
+  service: 'deezer',
+  title,
+  artists: 'Band',
+  sourceUrl: `u-${id}`,
+  uploaderTitled: false,
+});
+
 test('remote: edits the host playlists through the host, and queues from them', async ({ page, context }) => {
   const relay = new FakeRelay();
   await relay.attach(page);
-  const song = (id: string, title: string): Record<string, unknown> => ({
-    id,
-    service: 'deezer',
-    title,
-    artists: 'Band',
-    sourceUrl: `u-${id}`,
-    uploaderTitled: false,
-  });
   const roadTrip = {
     id: 'p1',
     name: 'Road Trip',
     source: null,
+    revision: 1,
     entries: [
       { id: 'e1', status: 'ready', track: song('t1', 'Alpha'), origin: null },
       { id: 'e2', status: 'unmatched', track: null, origin: song('t2', 'Bravo') },
@@ -205,9 +207,10 @@ test('remote: edits the host playlists through the host, and queues from them', 
     calls.push(`${request.method()} ${path}`);
     if (path === 'playlists') {
       return route.fulfill({
-        json: { playlists: [{ id: 'p1', name: roadTrip.name, source: null, songCount: roadTrip.entries.length }] },
+        json: { playlists: [{ ...roadTrip, entries: undefined, songCount: roadTrip.entries.length }] },
       });
     }
+    if (request.method() !== 'GET') roadTrip.revision++;
     if (path === 'playlists/p1' && request.method() === 'PATCH') roadTrip.name = String(body?.name);
     if (path === 'playlists/p1/entries/e2/track') {
       roadTrip.entries[1] = { id: 'e2', status: 'ready', track: body?.track as never, origin: song('t2', 'Bravo') };
@@ -238,7 +241,7 @@ test('remote: edits the host playlists through the host, and queues from them', 
 
   await remote.getByTestId('playlist-entry-menu').nth(1).click();
   await remote.getByTestId('playlist-entry-change').click();
-  await remote.getByTestId('playlist-pick-result-found').click();
+  await remote.getByTestId('music-search-result-found').click();
   await expect(remote.getByTestId('playlist-entry-status').nth(1)).toContainText('Plays Bravo (Live)');
   await expect(page.getByTestId('playlist-entry-status').nth(1)).toContainText('Plays Bravo (Live)');
 
@@ -251,6 +254,11 @@ test('remote: edits the host playlists through the host, and queues from them', 
     requestId: 99,
     request: { kind: 'addTrack', id: 'p1', track: song('x', 'Never offered') },
   });
+  relay.sendToHost({
+    kind: 'playlistRequest',
+    requestId: 100,
+    request: { kind: 'replaceTrack', id: 'p1', entryId: 'e3', track: song('x', 'Never offered') },
+  });
 
   await remote.getByTestId('playlist-entry-queue').last().click();
   await expect.poll(() => hostQueueLength(page)).toBe(1);
@@ -259,6 +267,51 @@ test('remote: edits the host playlists through the host, and queues from them', 
   await remote.getByTestId('remote-tab-queue').click();
   await expect(remote.getByTestId('remote-queue-item-title')).toHaveText(['Charlie', 'Bravo (Live)', 'Charlie']);
   expect(calls).not.toContain('POST playlists/p1/entries');
+  expect(calls).not.toContain('PUT playlists/p1/entries/e3/track');
+});
+
+test('remote: queues as much of a long playlist as fits, and says so', async ({ page, context }) => {
+  const relay = new FakeRelay();
+  await relay.attach(page);
+  const entries = Array.from({ length: 120 }, (_, i) => ({
+    id: `e${i}`,
+    status: 'ready',
+    track: song(`t${i}`, `Song ${i}`),
+    origin: null,
+  }));
+  const long = { id: 'p1', name: 'Long One', source: null, revision: 1 };
+  await page.route('**/api/music/playlists**', (route) =>
+    route.fulfill({
+      json: new URL(route.request().url()).pathname.endsWith('/playlists')
+        ? { playlists: [{ ...long, songCount: entries.length }] }
+        : { ...long, entries },
+    }),
+  );
+  let releaseFetch = (): void => {};
+  const fetchHeld = new Promise<void>((resolve) => {
+    releaseFetch = resolve;
+  });
+  await page.route('**/api/music/fetch', async (route) => {
+    await fetchHeld;
+    await route.fulfill({ status: 500, json: { detail: 'no audio here' } });
+  });
+  await page.goto(HOST_PATH);
+  await expect(page.getByTestId('session-code')).toHaveText(E2E_SESSION_ID);
+
+  const remote = await context.newPage();
+  await relay.attach(remote);
+  await remote.goto(REMOTE_PATH);
+  await expect(remote.getByTestId('remote-connection')).toHaveText('Connected');
+  await remote.getByTestId('remote-tab-playlists').click();
+  await remote.getByTestId('playlist-row').click();
+  await remote.getByTestId('playlist-queue-all').click();
+  await expect(remote.getByTestId('remote-added')).toContainText('Added 100 of 120 songs to the queue.');
+  expect(await hostQueueLength(page)).toBe(100);
+
+  await remote.getByTestId('playlist-queue-all').click();
+  await expect(remote.getByText('The queue is full.')).toBeVisible();
+  expect(await hostQueueLength(page)).toBe(100);
+  releaseFetch();
 });
 
 type TrackMix = { id: string; role: string; volume: number; muted: boolean; effects: string[] };

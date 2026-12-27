@@ -449,7 +449,7 @@ describe('QueuePresenter', () => {
 
   const track = (id: string): TrackResult => ({ ...LADY_UPLOAD, id, title: id });
 
-  test('every streaming song starts downloading when queued, while another is preparing', () => {
+  test('songs within the download-ahead limit start downloading when queued, while another is preparing', () => {
     const { presenter, pending, downloading, add } = setup();
     add('preparing');
     presenter.add({ kind: 'streaming', track: track('b') });
@@ -460,9 +460,10 @@ describe('QueuePresenter', () => {
 
   test('only songs within the download-ahead limit download and prepare; the rest follow as it moves', async () => {
     const settings = observable({ downloadAhead: 2 });
-    const { presenter, store, pending, downloading } = setup(settings);
+    const { presenter, store, pending, downloading, identifying } = setup(settings);
     presenter.addAll(['a', 'b', 'c', 'd'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
     expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b']);
+    expect(identifying.map((i) => i.track.id)).toEqual(['a', 'b']);
     expect(pending.map((p) => p.name)).toEqual(['a']);
 
     presenter.remove(store.items[0].id);
@@ -475,6 +476,19 @@ describe('QueuePresenter', () => {
       settings.downloadAhead = 3;
     });
     expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b', 'c', 'd']);
+    expect(identifying.map((i) => i.track.id)).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  test('a song past the download-ahead limit does not prepare while one within it waits on its video', async () => {
+    const { presenter, pending, downloading } = setup(observable({ downloadAhead: 1 }));
+    presenter.addAll(['a', 'b'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
+    pending[0].resolve();
+    await flush();
+    expect(pending.map((p) => p.name)).toEqual(['a']);
+
+    downloading[0].finishVideo();
+    await flush();
+    expect(pending.map((p) => p.name)).toEqual(['a', 'b']);
   });
 
   test('a failed song gives up its place in the download-ahead limit', async () => {

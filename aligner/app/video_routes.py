@@ -12,7 +12,7 @@ router = APIRouter()
 @router.get("/video/{video_id}")
 async def get_video(video_id: str) -> FileResponse:
     """Serve the muted backing video from the disk cache, or 404: `/music/fetch`
-    downloads it when a song is queued, and the page falls back to the YouTube
+    downloads it along with the song's audio, and the page falls back to the YouTube
     embed without one. Honours Range requests so the `<video>` element can seek."""
     path = cached_video(video_id) if is_valid_video_id(video_id) else None
     if path is None:

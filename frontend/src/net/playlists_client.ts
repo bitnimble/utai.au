@@ -15,12 +15,26 @@ export type Playlist = {
   name: string;
   source: PlaylistSource | null;
   entries: PlaylistEntry[];
+  /** Goes up with every change. */
+  revision: number;
 };
 
-export type PlaylistSummary = { id: string; name: string; source: PlaylistSource | null; songCount: number };
+export type PlaylistSummary = Omit<Playlist, 'entries'> & { songCount: number };
+
+export const MAX_PLAYLIST_NAME_CHARS = 200;
+export const MAX_PLAYLIST_URL_CHARS = 2000;
 
 export function readyEntries(playlist: Playlist): ReadyEntry[] {
   return playlist.entries.filter((e): e is ReadyEntry => e.status === 'ready');
+}
+
+/** What an entry is listed as: the source's own song where there is one, whatever it's matched to. */
+export function entrySong(entry: PlaylistEntry): TrackResult {
+  return entry.status === 'ready' ? (entry.origin ?? entry.track) : entry.origin;
+}
+
+export function summarize({ entries, ...playlist }: Playlist): PlaylistSummary {
+  return { ...playlist, songCount: entries.length };
 }
 
 export async function listPlaylists(): Promise<PlaylistSummary[]> {
@@ -81,8 +95,8 @@ function entryUrl(id: string, entryId: string, ...rest: string[]): string {
 function send(url: string, method: string, body?: unknown): Promise<Response> {
   return backendFetch(url, {
     method,
-    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: body == null ? undefined : { 'content-type': 'application/json' },
+    body: body == null ? undefined : JSON.stringify(body),
   });
 }
 
@@ -101,11 +115,8 @@ function parseSummary(raw: unknown): PlaylistSummary | undefined {
     name: r.name,
     source: parseSource(r.source),
     songCount: typeof r.songCount === 'number' ? r.songCount : 0,
+    revision: typeof r.revision === 'number' ? r.revision : 0,
   };
-}
-
-export function summarize({ id, name, source, entries }: Playlist): PlaylistSummary {
-  return { id, name, source, songCount: entries.length };
 }
 
 function parsePlaylist(raw: unknown): Playlist | undefined {
@@ -117,6 +128,7 @@ function parsePlaylist(raw: unknown): Playlist | undefined {
     name: r.name,
     source: parseSource(r.source),
     entries: Array.isArray(r.entries) ? r.entries.map(parseEntry).filter(isPresent) : [],
+    revision: typeof r.revision === 'number' ? r.revision : 0,
   };
 }
 

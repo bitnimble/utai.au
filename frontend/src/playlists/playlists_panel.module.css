@@ -1,69 +1,28 @@
 .panel {
-    flex: 1 1 auto;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
+    composes: panel from '../music_source/music_search_panel.module.css';
 }
 
 .form {
-    display: flex;
-    align-items: stretch;
-    gap: 8px;
-    padding: 14px 16px;
+    composes: form from '../music_source/music_search_panel.module.css';
 }
 
 .field {
-    composes: field from '../ui/form/form.module.css';
-    flex: 1 1 0;
-    min-width: 0;
-}
-
-.primaryButton,
-.secondaryButton {
-    flex: 0 0 auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    border-radius: var(--radius-sm);
+    composes: field from '../music_source/music_search_panel.module.css';
 }
 
 .primaryButton {
     composes: primary from '../ui/button/button.module.css';
+    flex: 0 0 auto;
 }
 
 .secondaryButton {
     composes: secondary from '../ui/button/button.module.css';
+    flex: 0 0 auto;
 }
 
 .iconButton {
+    composes: iconButton from '../queue/queue_view.module.css';
     flex: 0 0 auto;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 26px;
-    height: 26px;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--color-text-secondary);
-    cursor: pointer;
-}
-
-.iconButton:hover:not(:disabled) {
-    background: var(--color-bg-hover);
-    color: var(--color-text-strong);
-}
-
-.iconButton:disabled {
-    opacity: 0.4;
-    cursor: default;
-}
-
-@media (pointer: coarse) {
-    .iconButton {
-        width: 40px;
-        height: 40px;
-    }
 }
 
 .list {
@@ -94,11 +53,7 @@
 }
 
 .rowText {
-    flex: 1 1 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    min-width: 0;
+    composes: itemText from '../queue/queue_view.module.css';
 }
 
 .title {
@@ -116,10 +71,7 @@
 }
 
 .empty {
-    composes: bodySm from '../typography.module.css';
-    margin: 0;
-    padding: 24px 16px;
-    color: var(--color-text-muted-alt);
+    composes: empty from '../queue/queue_view.module.css';
 }
 
 .footer {
@@ -135,12 +87,6 @@
     align-items: center;
     gap: 8px;
     padding: 10px 8px 6px;
-}
-
-.nameField {
-    composes: field from '../ui/form/form.module.css';
-    flex: 1 1 auto;
-    min-width: 0;
 }
 
 .actions {
@@ -162,60 +108,31 @@
     background: var(--color-bg-neutral);
 }
 
-.entryTitle,
-.entryArtist,
-.status {
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-}
-
 .entryTitle {
-    composes: bodyMd from '../typography.module.css';
-    color: var(--color-text);
+    composes: itemTitle from '../queue/queue_view.module.css';
 }
 
 .entryArtist {
-    composes: bodySm from '../typography.module.css';
-    color: var(--color-text-secondary);
+    composes: itemArtist from '../queue/queue_view.module.css';
 }
 
 .status {
-    composes: bodySm from '../typography.module.css';
-    color: var(--color-text-muted-alt);
+    composes: status from '../queue/queue_view.module.css';
 }
 
 .statusSpinner {
-    margin-right: 6px;
-    vertical-align: -1px;
+    composes: statusSpinner from '../queue/queue_view.module.css';
 }
 
 .statusFailed {
-    color: var(--color-error);
-}
-
-.pickResult {
-    composes: resultItem from '../music_source/music_search_panel.module.css';
-}
-
-.pickResult:hover {
-    background: var(--color-bg-cream);
+    composes: statusFailed from '../queue/queue_view.module.css';
 }
 
 .placeholder {
-    composes: bodyMd from '../typography.module.css';
-    min-height: 160px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
+    composes: placeholder from '../music_source/music_search_panel.module.css';
     border-top: 1px solid var(--color-border);
-    text-align: center;
-    color: var(--color-text-muted-alt);
 }
 
 .menuLabel {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
+    composes: menuLabel from '../queue/queue_view.module.css';
 }

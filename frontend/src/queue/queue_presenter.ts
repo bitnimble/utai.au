@@ -70,7 +70,7 @@ export class QueuePresenter {
       reaction(
         () => this.store.workingItems.map((i) => i.id),
         () => {
-          this.downloadWorkingItems();
+          this.startWorkingItems();
           this.prepareNext();
         },
         { fireImmediately: true, equals: comparer.shallow },
@@ -175,14 +175,14 @@ export class QueuePresenter {
     const label = sourceLabel(source);
     const id = `queue-${++this.itemIdCounter}`;
     this.store.items.push({ id, ...label, source, status: { kind: 'waiting' } });
-    if (source.kind === 'streaming') this.identifyItem(id, source.track);
     return label;
   }
 
-  private downloadWorkingItems(): void {
+  private startWorkingItems(): void {
     for (const { id, source, status } of this.store.workingItems) {
-      if (source.kind !== 'streaming' || status.kind === 'ready' || this.downloads.has(id)) continue;
-      this.downloadItem(id, source.track);
+      if (source.kind !== 'streaming' || status.kind === 'ready') continue;
+      if (!this.identities.has(id)) this.identifyItem(id, source.track);
+      if (!this.downloads.has(id)) this.downloadItem(id, source.track);
     }
   }
 

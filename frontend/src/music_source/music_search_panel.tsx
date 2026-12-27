@@ -2,11 +2,11 @@ import classNames from 'classnames';
 import { Music, Search } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import React from 'react';
-import type { TrackResult } from 'src/net/music_source_client';
+import { MAX_SEARCH_QUERY_CHARS, type TrackResult } from 'src/net/music_source_client';
 import { ScoreSpinner } from 'src/ui/score_spinner/score_spinner';
 import { MusicSourcePresenterContext, MusicSourceStoreContext } from './music_source_contexts';
 import type { MusicSourcePresenter } from './music_source_presenter';
-import type { MusicSourceStore } from './music_source_store';
+import type { MusicSourceStore, SearchPhase } from './music_source_store';
 import styles from './music_search_panel.module.css';
 
 /**
@@ -20,60 +20,96 @@ export const MusicSearchPanel = observer(function MusicSearchPanel() {
     void presenter.ensureLoaded();
   }, [presenter]);
 
-  const onSubmit = (e: React.FormEvent): void => {
-    e.preventDefault();
-    void presenter.search(store.searchQuery);
-  };
-  const searching = store.searchPhase.kind === 'searching';
-
   return (
     <div className={styles.panel} data-testid="music-search">
-      <form className={styles.form} onSubmit={onSubmit}>
-        <input
-          type="text"
-          className={styles.field}
-          value={store.searchQuery}
-          onChange={(e) => presenter.setQuery(e.target.value)}
-          placeholder="Search songs (e.g. Daft Punk Get Lucky)"
-          aria-label="Search query"
-          data-testid="music-search-input"
-        />
-        <button
-          type="submit"
-          className={styles.searchButton}
-          disabled={store.searchQuery.trim().length === 0}
-          aria-busy={searching}
-          aria-label={searching ? 'Searching' : 'Search'}
-          title={searching ? 'Searching…' : 'Search'}
-          data-testid="music-search-submit"
-        >
-          <Search size={16} aria-hidden="true" />
-        </button>
-      </form>
-      <ResultsView store={store} presenter={presenter} />
+      <SearchForm
+        query={store.searchQuery}
+        searching={store.searchPhase.kind === 'searching'}
+        onQueryChange={(query) => presenter.setQuery(query)}
+        onSubmit={() => void presenter.search(store.searchQuery)}
+      />
+      <SearchResults
+        phase={store.searchPhase}
+        results={store.results}
+        selectedId={store.selectedId}
+        onPick={(result) => presenter.selectResult(result.id)}
+      />
       <QueueFooter store={store} presenter={presenter} />
     </div>
   );
 });
 
-const ResultsView = observer(function ResultsView({
-  store,
-  presenter,
+export const SearchForm = observer(function SearchForm({
+  query,
+  searching,
+  autoFocus,
+  onQueryChange,
+  onSubmit,
 }: {
-  store: MusicSourceStore;
-  presenter: MusicSourcePresenter;
+  query: string;
+  searching: boolean;
+  autoFocus?: boolean;
+  onQueryChange: (query: string) => void;
+  onSubmit: () => void;
 }) {
-  const phase = store.searchPhase;
+  return (
+    <form
+      className={styles.form}
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmit();
+      }}
+    >
+      <input
+        type="text"
+        className={styles.field}
+        value={query}
+        onChange={(e) => onQueryChange(e.target.value)}
+        maxLength={MAX_SEARCH_QUERY_CHARS}
+        placeholder="Search songs (e.g. Daft Punk Get Lucky)"
+        aria-label="Search query"
+        autoFocus={autoFocus}
+        data-testid="music-search-input"
+      />
+      <button
+        type="submit"
+        className={styles.searchButton}
+        disabled={query.trim().length === 0}
+        aria-busy={searching}
+        aria-label={searching ? 'Searching' : 'Search'}
+        title={searching ? 'Searching…' : 'Search'}
+        data-testid="music-search-submit"
+      >
+        <Search size={16} aria-hidden="true" />
+      </button>
+    </form>
+  );
+});
+
+export const SearchResults = observer(function SearchResults({
+  phase,
+  results,
+  selectedId,
+  disabled,
+  onPick,
+}: {
+  phase: SearchPhase;
+  results: TrackResult[];
+  selectedId?: string;
+  disabled?: boolean;
+  onPick: (result: TrackResult) => void;
+}) {
   if (phase.kind === 'results') {
     return (
       <div className={styles.results} data-testid="music-search-results">
         <ul className={styles.resultsList}>
-          {store.results.map((result) => (
+          {results.map((result) => (
             <ResultRow
               key={result.id}
               result={result}
-              selected={result.id === store.selectedId}
-              onPick={() => presenter.selectResult(result.id)}
+              selected={result.id === selectedId}
+              disabled={disabled}
+              onPick={() => onPick(result)}
             />
           ))}
         </ul>
@@ -100,10 +136,12 @@ const ResultsView = observer(function ResultsView({
 const ResultRow = observer(function ResultRow({
   result,
   selected,
+  disabled,
   onPick,
 }: {
   result: TrackResult;
   selected: boolean;
+  disabled?: boolean;
   onPick: () => void;
 }) {
   return (
@@ -111,7 +149,8 @@ const ResultRow = observer(function ResultRow({
       <button
         type="button"
         className={classNames(styles.resultItem, selected && styles.resultItemSelected)}
-        aria-pressed={selected}
+        disabled={disabled}
+        aria-current={selected}
         onClick={onPick}
         data-testid={`music-search-result-${result.id}`}
       >

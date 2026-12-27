@@ -10,24 +10,25 @@ export type SongPicker = {
   query: string;
   phase: SearchPhase;
   results: TrackResult[];
+  saving: boolean;
 };
 
 export class PlaylistsStore {
   summaries: PlaylistSummary[] = [];
   loaded = false;
+  /** Goes up whenever a playlist changes here, for remotes to know theirs are stale. */
+  changeCount = 0;
   importUrl = '';
   importing = false;
+  creating = false;
   openId: string | undefined = undefined;
-  open: Playlist | undefined = undefined;
+  /** Unset while the one behind `openId` loads. */
+  openPlaylist: Playlist | undefined = undefined;
   syncing = false;
   picker: SongPicker | undefined = undefined;
 
   constructor() {
-    makeAutoObservable(this, { summaries: observable.ref, open: observable.ref, picker: observable.ref });
-  }
-
-  get openPlaylist(): Playlist | undefined {
-    return this.open != null && this.open.id === this.openId ? this.open : undefined;
+    makeAutoObservable(this, { summaries: observable.ref, openPlaylist: observable.ref, picker: observable.ref });
   }
 
   get openPlaylistMatching(): boolean {

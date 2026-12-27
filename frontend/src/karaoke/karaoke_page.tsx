@@ -267,7 +267,8 @@ function buildSessionHost(hostSession: HostSession, session: Session): SessionHo
     appSettings: appSettingsStore,
     appSettingsPresenter,
     searchTracks,
-    playlists: PLAYLISTS_API,
+    playlistsApi: PLAYLISTS_API,
+    playlists: session.playlists,
     playlistsPresenter: session.playlistsPresenter,
   });
   return { sessionHost, sessionHostPresenter };

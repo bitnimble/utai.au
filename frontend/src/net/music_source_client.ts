@@ -34,6 +34,8 @@ export type MusicConfig = {
   includeYoutubeSearch: boolean;
 };
 
+export const MAX_SEARCH_QUERY_CHARS = 200;
+
 export type TrackResult = {
   id: string;
   service: string;

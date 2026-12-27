@@ -66,6 +66,7 @@
 }
 
 .iconButton {
+    composes: reset from '../ui/button/button.module.css';
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -75,12 +76,22 @@
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--color-text-secondary);
-    cursor: pointer;
 }
 
-.iconButton:hover {
+.iconButton:hover:not(:disabled) {
     background: var(--color-bg-hover);
     color: var(--color-text-strong);
+}
+
+.iconButton:disabled {
+    opacity: 0.4;
+}
+
+@media (pointer: coarse) {
+    .iconButton {
+        width: 40px;
+        height: 40px;
+    }
 }
 
 .empty {

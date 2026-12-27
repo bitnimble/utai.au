@@ -19,6 +19,7 @@ import { observer } from 'mobx-react-lite';
 import React from 'react';
 import { MAX_SPEED, MIN_SPEED, SPEED_STEP } from 'src/editing/playback/playback_engine';
 import { formatDuration, ResultSummary } from 'src/music_source/music_search_panel';
+import { MAX_SEARCH_QUERY_CHARS } from 'src/net/music_source_client';
 import { PlaylistsPresenterContext, PlaylistsStoreContext } from 'src/playlists/playlists_contexts';
 import { PlaylistsPanel } from 'src/playlists/playlists_panel';
 import { PlaylistsPresenter } from 'src/playlists/playlists_presenter';
@@ -46,13 +47,9 @@ export const RemotePage = observer(function RemotePage({ sessionId, apiBase }: {
     const playlists = new PlaylistsStore();
     const playlistsPresenter = new PlaylistsPresenter(
       playlists,
-      hostPlaylistsApi((command, opts) => presenter.request(command, opts)),
-      (playlist, entries) =>
-        presenter.addFromPlaylist(
-          playlist.id,
-          entries.map((e) => e.id),
-          entries.length === 1 ? entries[0].track.title : `${entries.length} songs`,
-        ),
+      hostPlaylistsApi(presenter),
+      (playlist, entries) => void presenter.addFromPlaylist(playlist, entries),
+      () => (store.connected ? store.host?.playlistsRevision : undefined),
     );
     return { store, presenter, playlists, playlistsPresenter };
   });
@@ -486,7 +483,7 @@ const RemoteSearch = observer(function RemoteSearch({ store, presenter }: Props)
   const searching = phase.kind === 'searching';
   const onSubmit = (e: React.FormEvent): void => {
     e.preventDefault();
-    presenter.search();
+    void presenter.search();
   };
   let placeholder: string | undefined;
   if (phase.kind === 'idle') placeholder = 'Search for a song, then add it to the queue.';
@@ -501,6 +498,7 @@ const RemoteSearch = observer(function RemoteSearch({ store, presenter }: Props)
           className={styles.searchField}
           value={store.searchQuery}
           onChange={(e) => presenter.setQuery(e.target.value)}
+          maxLength={MAX_SEARCH_QUERY_CHARS}
           placeholder="Search songs"
           aria-label="Search query"
           enterKeyHint="search"

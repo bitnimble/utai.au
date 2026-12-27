@@ -100,6 +100,10 @@ class AccountPool(Protocol):
     def append_account(self, entry: dict[str, Any]) -> None: ...
 
 
+class SearchFailed(RuntimeError):
+    pass
+
+
 class MusicFacade:
     def __init__(
         self,
@@ -145,6 +149,9 @@ class MusicFacade:
             )
             for s in SERVICE_CATALOG
         ]
+
+    def configured_services(self) -> set[str]:
+        return {s.id for s in self.services() if s.configured}
 
     def get_config(self) -> MusicConfig:
         return self._effective_config()
@@ -234,11 +241,15 @@ class MusicFacade:
         services = self._search_services()
         await self._ensure_anonymous_seeded(services)
         merged: list[TrackResult] = []
+        failures: list[Exception] = []
         for service in services:
             try:
                 merged.extend(await self._search_service(service, query))
             except Exception as exc:  # noqa: BLE001 - one service failing must not sink the search
                 log.warning("search on %s failed: %s", service, exc)
+                failures.append(exc)
+        if failures and len(failures) == len(services):
+            raise SearchFailed(f"No music service could be searched: {failures[0]}")
         return merged
 
     async def _search_service(self, service: str, query: str) -> list[TrackResult]:
@@ -373,7 +384,7 @@ class MusicFacade:
         """Every connected (configured) service, in priority order, search
         queries them all, there's no per-service opt-out. A service without a
         usable account is dropped here; `_index_for_service` skips it too."""
-        configured = {s.id for s in self.services() if s.configured}
+        configured = self.configured_services()
         return [s for s in self._effective_config().priority if s in configured]
 
     async def _ensure_anonymous_seeded(self, services: list[str]) -> None:

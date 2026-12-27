@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -10,6 +11,7 @@ from app.music.models import PlaylistEntry, PlaylistSource, TrackResult
 from app.music.playlists import (
     PlaylistImportError,
     Playlists,
+    PlaylistSourceUnavailable,
     SourcePlaylist,
     best_match,
     match_query,
@@ -66,41 +68,79 @@ def test_spotify_embed_playlist() -> None:
             {"uri": "spotify:episode:BBB", "title": "Podcast", "entityType": "episode"},
         ],
     }
-    data = {"props": {"pageProps": {"state": {"data": {"entity": entity}}}}}
-    html = f'<html><script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script></html>'
+    playlist = spotify_embed_playlist(_embed_page({"state": {"data": {"entity": entity}}}))
 
-    playlist = spotify_embed_playlist(html)
+    assert playlist == SourcePlaylist(
+        "Mix",
+        [
+            TrackResult(id="AAA", service="spotify", title="One", artists="X, Y", durationSec=200.0,
+                        sourceUrl="https://open.spotify.com/track/AAA")
+        ],
+        truncated=False,
+    )
 
-    assert playlist.name == "Mix"
-    assert playlist.tracks == [
-        TrackResult(id="AAA", service="spotify", title="One", artists="X, Y", durationSec=200.0,
-                    sourceUrl="https://open.spotify.com/track/AAA")
-    ]
+
+def _embed_page(page_props: dict[str, Any]) -> str:
+    data = json.dumps({"props": {"pageProps": page_props}})
+    return f'<html><script id="__NEXT_DATA__" type="application/json">{data}</script></html>'
+
+
+def test_a_full_spotify_embed_is_only_the_start_of_the_playlist() -> None:
+    rows = [{"uri": f"spotify:track:{i}", "title": "T", "entityType": "track"} for i in range(100)]
+
+    playlist = spotify_embed_playlist(_embed_page({"state": {"data": {"entity": {"name": "Long", "trackList": rows}}}}))
+
+    assert len(playlist.tracks) == 100
+    assert playlist.truncated
+
+
+def test_a_missing_spotify_playlist_is_told_from_an_unreadable_page() -> None:
     with pytest.raises(PlaylistImportError):
-        spotify_embed_playlist("<html></html>")
+        spotify_embed_playlist(_embed_page({"status": 404, "title": "Page not found"}))
+    for page in ("<html></html>", _embed_page({"state": {"data": {"entity": {"name": "No track list"}}}})):
+        with pytest.raises(PlaylistSourceUnavailable):
+            spotify_embed_playlist(page)
+
+
+def _merge(
+    entries: list[PlaylistEntry], synced_ids: list[str], source_ids: list[str], truncated: bool = False
+) -> tuple[list[str], list[str]]:
+    source = SourcePlaylist("Mix", [_track(i) for i in source_ids], truncated)
+    merged, synced = merge_sync(entries, synced_ids, source, lambda t: PlaylistEntry(id=f"e-{t.id}", origin=t))
+    return _ids(merged), synced
 
 
 def test_merge_sync_drops_removed_adds_new_and_keeps_local() -> None:
     entries = [_imported("a"), _local("mine"), _imported("b"), _imported("c")]
-    source = [_track("a"), _track("new1"), _track("c"), _track("new2")]
 
-    merged = merge_sync(entries, ["a", "b", "c"], source, lambda t: PlaylistEntry(id=f"e-{t.id}", origin=t))
-
-    assert _ids(merged) == ["e-a", "e-new1", "e-mine", "e-c", "e-new2"]
+    assert _merge(entries, ["a", "b", "c"], ["a", "new1", "c", "new2"]) == (
+        ["e-a", "e-new1", "e-mine", "e-c", "e-new2"],
+        ["a", "new1", "c", "new2"],
+    )
 
 
 def test_merge_sync_keeps_a_song_removed_here_removed() -> None:
-    entries = [_imported("a")]
-
-    merged = merge_sync(entries, ["a", "b"], [_track("a"), _track("b")], lambda t: PlaylistEntry(id=f"e-{t.id}", origin=t))
-
-    assert _ids(merged) == ["e-a"]
+    assert _merge([_imported("a")], ["a", "b"], ["a", "b"])[0] == ["e-a"]
 
 
 def test_merge_sync_puts_a_song_with_nothing_before_it_first() -> None:
-    merged = merge_sync([_imported("a")], ["a"], [_track("z"), _track("a")], lambda t: PlaylistEntry(id=f"e-{t.id}", origin=t))
+    assert _merge([_imported("a")], ["a"], ["z", "a"])[0] == ["e-z", "e-a"]
 
-    assert _ids(merged) == ["e-z", "e-a"]
+
+def test_a_truncated_source_drops_only_songs_missing_from_between_visible_ones() -> None:
+    entries = [_imported("a"), _imported("b"), _imported("c"), _imported("d")]
+
+    # "b" is gone from the middle; "d" may only have been pushed past the end by "new".
+    assert _merge(entries, ["a", "b", "c", "d"], ["new", "a", "c"], truncated=True) == (
+        ["e-new", "e-a", "e-c", "e-d"],
+        ["new", "a", "c", "d"],
+    )
+
+
+def test_a_song_removed_here_stays_removed_after_leaving_and_reentering_a_truncated_view() -> None:
+    _, synced = _merge([_imported("a")], ["a", "b"], ["new", "a"], truncated=True)
+
+    assert _merge([_imported("a")], synced, ["a", "b"], truncated=True)[0] == ["e-a"]
 
 
 def test_best_match_wants_the_title_and_an_artist_preferring_the_same_length() -> None:
@@ -113,6 +153,31 @@ def test_best_match_wants_the_title_and_an_artist_preferring_the_same_length() -
     assert best_match([cover, long_version], wanted) == long_version
     assert best_match([cover], wanted) is None
     assert match_query(_track("q", title="Song - 2011 Remaster", artists="A, B")) == "A Song"
+
+
+@pytest.mark.parametrize(
+    ("title", "artists", "candidate_title", "candidate_artists", "matches"),
+    [
+        ("Here Comes the Sun", "The Beatles", "Here Comes the Sun", "The Covers", False),
+        ("Here Comes the Sun", "The Beatles", "The Beatles - Here Comes the Sun", "uploader", True),
+        ("Duet", "First, Second", "Duet", "Second", True),
+        ("Song (feat. Guest) [From the Film]", "Band", "Song", "Band", True),
+        ("Song", "Band", "Song (Live at Wembley)", "Band", False),
+        ("Song", "Band", "Song (Official Video)", "Band", True),
+        ("Song - Some DJ Remix", "Band", "Song", "Band", False),
+        ("Song - Some DJ Remix", "Band", "Song (Some DJ Remix)", "Band", True),
+        ("黄色 - Yellow", "back number", "黄色 - Yellow", "back number", True),
+        ("(((((ultraSOUND)))))", "Reol", "(((((ultraSOUND)))))", "Reol", True),
+        ("???", "Band", "???", "Band", True),
+        ("???", "Band", "Other", "Band", False),
+    ],
+)
+def test_best_match_tells_the_recording_wanted_from_others(
+    title: str, artists: str, candidate_title: str, candidate_artists: str, matches: bool
+) -> None:
+    candidate = _track("c", "youtube_music", title=candidate_title, artists=candidate_artists)
+
+    assert (best_match([candidate], _track("w", title=title, artists=artists)) == candidate) is matches
 
 
 class FakeReader:
@@ -203,9 +268,99 @@ def test_a_failed_search_leaves_the_song_to_match_on_the_next_read(tmp_path: Pat
     asyncio.run(run())
 
 
-def test_an_unreadable_file_is_kept_aside_not_overwritten(tmp_path: Path) -> None:
+def test_a_song_picked_or_deleted_while_its_search_runs_is_left_alone(tmp_path: Path) -> None:
+    reader = FakeReader(SourcePlaylist("Mix", [_track("a")]))
+
+    async def run() -> None:
+        searching, finish = asyncio.Event(), asyncio.Event()
+
+        async def held_search(query: str) -> list[TrackResult]:
+            searching.set()
+            await finish.wait()
+            return [_track("late", "youtube_music", title="Song a")]
+
+        playlists = Playlists(tmp_path / "playlists.json", reader, held_search, lambda: set())
+        picked = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
+        deleted = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
+        await searching.wait()
+        await playlists.replace_track(picked.id, picked.entries[0].id, _track("mine", "youtube_music"))
+        await playlists.delete(deleted.id)
+        finish.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        [left] = playlists.all()
+        assert [e.track and e.track.id for e in left.entries] == ["mine"]
+
+    asyncio.run(run())
+
+
+def test_sync_retries_unmatched_songs(tmp_path: Path) -> None:
+    reader = FakeReader(SourcePlaylist("Mix", [_track("a")]))
+    found: list[TrackResult] = []
+
+    async def search(query: str) -> list[TrackResult]:
+        return found
+
+    async def run() -> None:
+        playlists = Playlists(tmp_path / "playlists.json", reader, search, lambda: set())
+        imported = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
+        await _matched(playlists, imported.id)
+        assert playlists.get(imported.id).entries[0].status == "unmatched"
+
+        found.append(_track("yt-a", "youtube_music", title="Song a"))
+        await playlists.sync(imported.id)
+        await _matched(playlists, imported.id)
+        assert playlists.get(imported.id).entries[0].status == "ready"
+
+    asyncio.run(run())
+
+
+def test_a_source_that_comes_back_empty_changes_nothing(tmp_path: Path) -> None:
+    reader = FakeReader(SourcePlaylist("Mix", [_track("a")]))
+
+    async def run() -> None:
+        playlists = _playlists(tmp_path / "playlists.json", reader, {"spotify"})
+        imported = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
+        reader.playlist = SourcePlaylist("Mix", [])
+        with pytest.raises(PlaylistSourceUnavailable):
+            await playlists.sync(imported.id)
+        assert playlists.get(imported.id) == imported
+
+    asyncio.run(run())
+
+
+def test_every_change_raises_the_revision(tmp_path: Path) -> None:
+    async def run() -> None:
+        playlists = _playlists(tmp_path / "playlists.json", FakeReader(SourcePlaylist("x", [])), set())
+        created = await playlists.create("One")
+        renamed = await playlists.rename(created.id, "Two")
+        added = await playlists.add_track(created.id, _track("a"))
+        assert created.revision < renamed.revision < added.revision
+
+    asyncio.run(run())
+
+
+def test_a_change_that_cannot_be_saved_is_not_shown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def full_disk(*_: object) -> None:
+        raise OSError("disk full")
+
+    async def run() -> None:
+        playlists = _playlists(tmp_path / "playlists.json", FakeReader(SourcePlaylist("x", [])), set())
+        kept = await playlists.create("Kept")
+        monkeypatch.setattr("app.music.playlists.os.replace", full_disk)
+        for change in (playlists.create("Lost"), playlists.rename(kept.id, "Lost"), playlists.delete(kept.id)):
+            with pytest.raises(OSError, match="disk full"):
+                await change
+        assert [p.name for p in playlists.all()] == ["Kept"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("content", [b'{"playlists": [{"id": 1}]}', b"\xff\xfe not utf-8"])
+def test_an_unreadable_file_is_kept_aside_not_overwritten(tmp_path: Path, content: bytes) -> None:
     path = tmp_path / "playlists.json"
-    path.write_text('{"playlists": [{"id": 1}]}', encoding="utf-8")
+    path.write_bytes(content)
 
     async def run() -> None:
         playlists = _playlists(path, FakeReader(SourcePlaylist("x", [])), set())
@@ -213,7 +368,15 @@ def test_an_unreadable_file_is_kept_aside_not_overwritten(tmp_path: Path) -> Non
         await playlists.create("Fresh")
 
     asyncio.run(run())
-    assert (tmp_path / "playlists.corrupt.json").read_text(encoding="utf-8") == '{"playlists": [{"id": 1}]}'
+    assert (tmp_path / "playlists.corrupt.json").read_bytes() == content
+
+
+def test_a_file_that_cannot_be_opened_is_an_error_not_an_empty_list(tmp_path: Path) -> None:
+    path = tmp_path / "playlists.json"
+    path.mkdir()
+
+    with pytest.raises(OSError):
+        _playlists(path, FakeReader(SourcePlaylist("x", [])), set())
 
 
 def test_import_rejects_other_links(tmp_path: Path) -> None:

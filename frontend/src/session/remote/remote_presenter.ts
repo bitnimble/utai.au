@@ -1,32 +1,31 @@
 import { makeAutoObservable } from 'mobx';
-import { BackendUnreachableError } from 'src/net/backend_fetch';
-import type { TrackResult } from 'src/net/music_source_client';
+import type { SearchPhase } from 'src/music_source/music_source_store';
+import { BackendUnreachableError, isBackendUnreachable } from 'src/net/backend_fetch';
+import { MAX_SEARCH_QUERY_CHARS,type TrackResult } from 'src/net/music_source_client';
+import type { Playlist, ReadyEntry } from 'src/net/playlists_client';
 import { toastStore } from 'src/ui/toasts/toasts';
 import { SessionSocket, type SocketStatus } from '../session_client';
 import {
   type HostReply,
   hostReplySchema,
   hostStateSchema,
+  MAX_REMOTE_QUEUE_LENGTH,
   type RelayFrame,
   type RemoteCommand,
 } from '../session_protocol';
 import { type DragKey, type RemoteStore, type RemoteTab, trackDrag } from './remote_store';
 
-const SEARCH_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+const SEARCH_TIMEOUT_MS = 60_000;
 const OFFLINE_TOAST_TEST_ID = 'remote-offline';
 const DRAG_SEND_INTERVAL_MS = 150;
 
-type PendingRequest = {
-  resolve: (reply: HostReply) => void;
-  reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-};
+type PendingRequest = { resolve: (reply: HostReply) => void; reject: (reason: unknown) => void };
 
 export class RemotePresenter {
   private socket: SessionSocket | undefined;
   private nextRequestId = 0;
-  private searchRequestId = 0;
-  private searchTimer: ReturnType<typeof setTimeout> | undefined;
+  private searchController: AbortController | undefined;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly dragSends = new Map<DragKey, ThrottledSend>();
   private readonly releasedDrags = new Set<DragKey>();
@@ -41,8 +40,7 @@ export class RemotePresenter {
       | 'apiBase'
       | 'socket'
       | 'nextRequestId'
-      | 'searchRequestId'
-      | 'searchTimer'
+      | 'searchController'
       | 'pending'
       | 'dragSends'
       | 'releasedDrags'
@@ -51,47 +49,10 @@ export class RemotePresenter {
       apiBase: false,
       socket: false,
       nextRequestId: false,
-      searchRequestId: false,
-      searchTimer: false,
+      searchController: false,
       pending: false,
       dragSends: false,
       releasedDrags: false,
-      request: false,
-    });
-  }
-
-  /** Sends a command expecting a reply, and resolves with it. */
-  request(
-    command: (requestId: number) => RemoteCommand,
-    { signal, timeoutMs = SEARCH_TIMEOUT_MS }: { signal?: AbortSignal; timeoutMs?: number } = {},
-  ): Promise<HostReply> {
-    if (signal?.aborted) return Promise.reject(signal.reason);
-    const requestId = ++this.nextRequestId;
-    return new Promise((resolve, reject) => {
-      // Not connected: `send` has already said so.
-      if (!this.send(command(requestId))) return reject(new BackendUnreachableError());
-      const onAbort = (): void => {
-        settle();
-        reject(signal?.reason);
-      };
-      const settle = (): void => {
-        clearTimeout(timer);
-        this.pending.delete(requestId);
-        signal?.removeEventListener('abort', onAbort);
-      };
-      const timer = setTimeout(() => {
-        settle();
-        reject(new Error("The host didn't answer."));
-      }, timeoutMs);
-      this.pending.set(requestId, {
-        resolve: (reply) => {
-          settle();
-          resolve(reply);
-        },
-        reject,
-        timer,
-      });
-      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 
@@ -106,12 +67,7 @@ export class RemotePresenter {
   dispose(): void {
     this.socket?.close();
     this.socket = undefined;
-    clearTimeout(this.searchTimer);
-    for (const { timer, reject } of this.pending.values()) {
-      clearTimeout(timer);
-      reject(new Error('The remote closed.'));
-    }
-    this.pending.clear();
+    this.failPending();
     for (const send of this.dragSends.values()) send.cancel();
   }
 
@@ -166,6 +122,10 @@ export class RemotePresenter {
   }
 
   add(track: TrackResult): void {
+    if ((this.store.host?.queue.length ?? 0) >= MAX_REMOTE_QUEUE_LENGTH) {
+      toastStore.showError('The queue is full.');
+      return;
+    }
     if (this.send({ kind: 'add', track })) {
       toastStore.showSuccess(`Added ${track.title} to the queue.`, { testId: 'remote-added' });
     }
@@ -177,10 +137,28 @@ export class RemotePresenter {
     this.store.tab = tab;
   }
 
-  addFromPlaylist(playlistId: string, entryIds: string[], label: string): void {
-    if (this.send({ kind: 'addFromPlaylist', playlistId, entryIds })) {
-      toastStore.showSuccess(`Added ${label} to the queue.`, { testId: 'remote-added' });
+  async addFromPlaylist(playlist: Playlist, entries: ReadyEntry[]): Promise<void> {
+    let count: number;
+    try {
+      const reply = await this.request('queued', (requestId) => ({
+        kind: 'addFromPlaylist',
+        requestId,
+        playlistId: playlist.id,
+        entryIds: entries.map((e) => e.id),
+      }));
+      count = reply.count;
+    } catch (err) {
+      if (!isBackendUnreachable(err)) toastStore.showError(`Could not add to the queue: ${message(err)}`);
+      return;
     }
+    if (count === 0) {
+      toastStore.showError(`Nothing added: ${playlist.name} has changed on the host.`);
+      return;
+    }
+    let added = `${count} songs`;
+    if (entries.length === 1) added = entries[0].track.title;
+    else if (count < entries.length) added = `${count} of ${entries.length} songs`;
+    toastStore.showSuccess(`Added ${added} to the queue.`, { testId: 'remote-added' });
   }
 
   openShare(): void {
@@ -195,20 +173,63 @@ export class RemotePresenter {
     this.store.searchQuery = query;
   }
 
-  search(): void {
+  async search(): Promise<void> {
     const query = this.store.searchQuery.trim();
     if (query.length === 0) return;
-    const requestId = ++this.nextRequestId;
-    this.searchRequestId = requestId;
-    if (!this.send({ kind: 'search', requestId, query })) return;
+    this.searchController?.abort();
+    const controller = new AbortController();
+    this.searchController = controller;
     this.store.searchPhase = { kind: 'searching' };
-    clearTimeout(this.searchTimer);
-    this.searchTimer = setTimeout(() => this.searchTimedOut(requestId), SEARCH_TIMEOUT_MS);
+    try {
+      const results = await this.searchHost(query, controller.signal);
+      this.showSearch(results.length === 0 ? { kind: 'no-results' } : { kind: 'results' }, results);
+    } catch (err) {
+      if (!controller.signal.aborted) this.showSearch({ kind: 'error', message: message(err) }, []);
+    }
   }
 
-  private searchTimedOut(requestId: number): void {
-    if (requestId !== this.searchRequestId || this.store.searchPhase.kind !== 'searching') return;
-    this.store.searchPhase = { kind: 'error', message: "The host didn't answer." };
+  async searchHost(query: string, signal?: AbortSignal): Promise<TrackResult[]> {
+    const reply = await this.request(
+      'searchResults',
+      (requestId) => ({ kind: 'search', requestId, query: query.slice(0, MAX_SEARCH_QUERY_CHARS) }),
+      { signal, timeoutMs: SEARCH_TIMEOUT_MS },
+    );
+    return reply.results;
+  }
+
+  async request<K extends HostReply['kind']>(
+    kind: K,
+    command: (requestId: number) => RemoteCommand,
+    { signal, timeoutMs = REQUEST_TIMEOUT_MS }: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<Extract<HostReply, { kind: K }>> {
+    signal?.throwIfAborted();
+    const requestId = ++this.nextRequestId;
+    // Not connected: `send` has already said so.
+    if (!this.send(command(requestId))) throw new BackendUnreachableError();
+    const { promise, resolve, reject } = Promise.withResolvers<HostReply>();
+    this.pending.set(requestId, { resolve, reject });
+    const timer = setTimeout(() => reject(new Error("The host didn't answer.")), timeoutMs);
+    const onAbort = (): void => reject(signal?.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const reply = await promise;
+      if (reply.kind === 'error') throw new Error(reply.message);
+      if (!isReply(reply, kind)) throw new Error(`The host answered ${reply.kind}.`);
+      return reply;
+    } finally {
+      clearTimeout(timer);
+      this.pending.delete(requestId);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  private showSearch(phase: SearchPhase, results: TrackResult[]): void {
+    this.store.searchPhase = phase;
+    this.store.results = results;
+  }
+
+  private failPending(): void {
+    for (const { reject } of this.pending.values()) reject(new Error('Lost the connection to the host.'));
   }
 
   private send(command: RemoteCommand): boolean {
@@ -232,7 +253,9 @@ export class RemotePresenter {
 
   private setStatus(status: SocketStatus): void {
     this.store.status = status;
-    if (status !== 'open') this.store.drafts.clear();
+    if (status === 'open') return;
+    this.store.drafts.clear();
+    this.failPending();
   }
 
   private onFrame(frame: RelayFrame): void {
@@ -249,7 +272,7 @@ export class RemotePresenter {
         return;
       case 'reply': {
         const reply = hostReplySchema.safeParse(frame.reply);
-        if (reply.success) this.onReply(reply.data);
+        if (reply.success) this.pending.get(reply.data.requestId)?.resolve(reply.data);
         return;
       }
     }
@@ -257,8 +280,10 @@ export class RemotePresenter {
 
   private setHostConnected(connected: boolean): void {
     this.store.hostConnected = connected;
+    if (connected) return;
     // The sliders disable with the host gone, and a disabled input never reports the drag's end.
-    if (!connected) this.store.drafts.clear();
+    this.store.drafts.clear();
+    this.failPending();
   }
 
   private setHostState(raw: unknown): void {
@@ -274,23 +299,14 @@ export class RemotePresenter {
       if (key.startsWith('track:') && !liveTracks.has(key)) this.store.drafts.delete(key);
     }
   }
+}
 
-  private onReply(reply: HostReply): void {
-    const pending = this.pending.get(reply.requestId);
-    if (pending != null) return pending.resolve(reply);
-    if (reply.kind === 'searchResults' || reply.kind === 'searchError') this.onSearchReply(reply);
-  }
+function isReply<K extends HostReply['kind']>(reply: HostReply, kind: K): reply is Extract<HostReply, { kind: K }> {
+  return reply.kind === kind;
+}
 
-  private onSearchReply(reply: Extract<HostReply, { kind: 'searchResults' | 'searchError' }>): void {
-    if (reply.requestId !== this.searchRequestId) return;
-    clearTimeout(this.searchTimer);
-    if (reply.kind === 'searchError') {
-      this.store.searchPhase = { kind: 'error', message: reply.message };
-      return;
-    }
-    this.store.results = reply.results;
-    this.store.searchPhase = reply.results.length === 0 ? { kind: 'no-results' } : { kind: 'results' };
-  }
+function message(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 class ThrottledSend {

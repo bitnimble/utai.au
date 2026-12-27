@@ -1,10 +1,3 @@
-"""Our own playlists: songs from any service, persisted to one JSON file.
-
-Spotify and YouTube playlists are imported as copies that stay editable here; a
-sync pulls in the source's changes without undoing local ones. A song whose
-service has no usable account here is matched to a search result in the
-background.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -22,15 +15,16 @@ from typing import Any, Protocol
 import httpx
 
 from .models import Playlist, PlaylistEntry, PlaylistsFile, PlaylistSource, TrackResult
-from .youtube_music import matched_count, tokens
+from .youtube_music import OTHER_RECORDING_WORDS, YtMusicSearch, matched_count, tokens
 
 log = logging.getLogger(__name__)
 
 _MATCH_DURATION_TOLERANCE_SEC = 10.0
+_SPOTIFY_EMBED_MAX_TRACKS = 100
 _SPOTIFY_PLAYLIST = re.compile(r"(?:open\.spotify\.com/(?:[\w-]+/)?playlist/|spotify:playlist:)([A-Za-z0-9]{22})")
 _YOUTUBE_PLAYLIST = re.compile(r"(?:youtube\.com|youtu\.be)/.*[?&]list=([\w-]+)")
 _NEXT_DATA = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
-_TITLE_DECORATION = re.compile(r"\s*(?:[(\[].*?[)\]]|\s-\s.*)")
+_TITLE_DECORATION = re.compile(r"\s*(?:\([^()]*\)|\[[^\[\]]*\])|\s+-\s.*")
 
 
 class PlaylistNotFound(KeyError):
@@ -49,31 +43,31 @@ class PlaylistSourceUnavailable(RuntimeError):
 class SourcePlaylist:
     name: str
     tracks: list[TrackResult]
+    # `tracks` is only the start of the playlist.
+    truncated: bool = False
 
 
 class SourceReader(Protocol):
     async def read(self, source: PlaylistSource) -> SourcePlaylist: ...
 
 
-class YoutubePlaylists(Protocol):
-    async def playlist(self, playlist_id: str) -> tuple[str, list[TrackResult]]: ...
-
-
 class WebSourceReader:
-    def __init__(self, youtube: YoutubePlaylists) -> None:
+    def __init__(self, youtube: YtMusicSearch) -> None:
         self._youtube = youtube
 
     async def read(self, source: PlaylistSource) -> SourcePlaylist:
         if source.service == "youtube":
-            name, tracks = await self._youtube.playlist(source.id)
-            return SourcePlaylist(name, tracks)
+            try:
+                name, tracks, truncated = await self._youtube.playlist(source.id)
+            except KeyError as exc:
+                # What ytmusicapi raises for a page with no playlist in it.
+                raise PlaylistImportError("That YouTube playlist doesn't exist or isn't public.") from exc
+            return SourcePlaylist(name, tracks, truncated)
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
             resp = await client.get(
                 f"https://open.spotify.com/embed/playlist/{source.id}",
                 headers={"User-Agent": "Mozilla/5.0"},
             )
-        if resp.status_code == 404:
-            raise PlaylistImportError("That Spotify playlist doesn't exist or isn't public.")
         resp.raise_for_status()
         return spotify_embed_playlist(resp.text)
 
@@ -88,16 +82,20 @@ def parse_source_url(url: str) -> PlaylistSource | None:
 
 
 def spotify_embed_playlist(html: str) -> SourcePlaylist:
-    """The playlist in Spotify's embed page. The embed lists at most its first 100 tracks."""
     m = _NEXT_DATA.search(html)
-    if m is None:
-        raise PlaylistImportError("Spotify's playlist page didn't have the playlist in it.")
     try:
-        entity = json.loads(m.group(1))["props"]["pageProps"]["state"]["data"]["entity"]
-    except (ValueError, KeyError, TypeError) as exc:
-        raise PlaylistImportError("Spotify's playlist page didn't have the playlist in it.") from exc
-    tracks = [t for row in entity.get("trackList") or [] if (t := _spotify_track(row)) is not None]
-    return SourcePlaylist(str(entity.get("name") or "Spotify playlist"), tracks)
+        page = json.loads(m.group(1))["props"]["pageProps"] if m else {}
+        # The page itself is a 200.
+        if page.get("status") == 404:
+            raise PlaylistImportError("That Spotify playlist doesn't exist or isn't public.")
+        entity = page["state"]["data"]["entity"]
+        rows = entity["trackList"]
+        tracks = [t for row in rows if (t := _spotify_track(row)) is not None]
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
+        raise PlaylistSourceUnavailable("Spotify's playlist page didn't have the playlist in it.") from exc
+    return SourcePlaylist(
+        str(entity.get("name") or "Spotify playlist"), tracks, truncated=len(rows) >= _SPOTIFY_EMBED_MAX_TRACKS
+    )
 
 
 def _spotify_track(row: Any) -> TrackResult | None:
@@ -121,23 +119,29 @@ def _spotify_track(row: Any) -> TrackResult | None:
 def merge_sync(
     entries: list[PlaylistEntry],
     synced_ids: list[str],
-    source_tracks: list[TrackResult],
+    source: SourcePlaylist,
     new_entry: Callable[[TrackResult], PlaylistEntry],
-) -> list[PlaylistEntry]:
-    """`entries` brought up to date with the source: songs gone from it are
-    dropped, songs new to it since `synced_ids` are added after the song they
-    follow there, and songs added here are kept. One removed here stays removed."""
-    source_ids = [t.id for t in source_tracks]
-    in_source = set(source_ids)
+) -> tuple[list[PlaylistEntry], list[str]]:
+    """The entries after a sync, and the synced ids to store with them."""
+    source_ids = list(dict.fromkeys(t.id for t in source.tracks))
+    out_of_view = _after_last_in(synced_ids, set(source_ids)) if source.truncated else []
+    in_source = {*source_ids, *out_of_view}
     previously = set(synced_ids)
     merged = [e for e in entries if e.origin is None or e.origin.id in in_source]
     present = {e.origin.id for e in merged if e.origin is not None}
-    for i, track in enumerate(source_tracks):
+    for i, track in enumerate(source.tracks):
         if track.id in present or track.id in previously:
             continue
-        merged.insert(_after_preceding(merged, source_ids[:i]), new_entry(track))
+        merged.insert(_after_preceding(merged, [t.id for t in source.tracks[:i]]), new_entry(track))
         present.add(track.id)
-    return merged
+    return merged, [*source_ids, *out_of_view]
+
+
+def _after_last_in(synced_ids: list[str], visible: set[str]) -> list[str]:
+    """The synced songs after the last visible one: pushed out of a truncated
+    view, for all we can tell, where one missing from between visible songs was removed."""
+    last = max((i for i, source_id in enumerate(synced_ids) if source_id in visible), default=-1)
+    return synced_ids[last + 1 :]
 
 
 def _after_preceding(entries: list[PlaylistEntry], preceding_ids: list[str]) -> int:
@@ -149,25 +153,28 @@ def _after_preceding(entries: list[PlaylistEntry], preceding_ids: list[str]) -> 
 
 
 def best_match(candidates: list[TrackResult], wanted: TrackResult) -> TrackResult | None:
-    """The first candidate naming every word of `wanted`'s title and one of its
-    artists, preferring one of about the same length."""
-    title_words = tokens(_main_title(wanted.title))
-    if not title_words:
-        return None
-    artist_words = tokens(wanted.artists)
-
-    def names_it(candidate: TrackResult) -> bool:
-        words = tokens(f"{candidate.title} {candidate.artists}")
-        return matched_count(title_words, words) == len(title_words) and (
-            not artist_words or matched_count(artist_words, words) > 0
-        )
-
-    fitting = [c for c in candidates if names_it(c)]
+    fitting = [c for c in candidates if _is_same_song(c, wanted)]
     if wanted.durationSec is not None:
         for c in fitting:
             if c.durationSec is not None and abs(c.durationSec - wanted.durationSec) <= _MATCH_DURATION_TOLERANCE_SEC:
                 return c
     return fitting[0] if fitting else None
+
+
+def _is_same_song(candidate: TrackResult, wanted: TrackResult) -> bool:
+    words = tokens(f"{candidate.title} {candidate.artists}")
+    title_words = tokens(_main_title(wanted.title))
+    if title_words:
+        names_title = matched_count(title_words, words) == len(title_words)
+    else:
+        names_title = candidate.title.strip().casefold() == wanted.title.strip().casefold()
+    other_recording = OTHER_RECORDING_WORDS & (set(tokens(candidate.title)) - set(tokens(wanted.title)))
+    return names_title and not other_recording and _names_an_artist(words, wanted.artists)
+
+
+def _names_an_artist(words: list[str], artists: str) -> bool:
+    wanted = [name_words for name in artists.split(",") if (name_words := tokens(name))]
+    return not wanted or any(matched_count(name, words) == len(name) for name in wanted)
 
 
 def match_query(track: TrackResult) -> str:
@@ -176,7 +183,13 @@ def match_query(track: TrackResult) -> str:
 
 
 def _main_title(title: str) -> str:
-    return _TITLE_DECORATION.sub("", title).strip() or title
+    """`title` without its "(feat. X)" or "- 2011 Remaster", but with its "(X Remix)": that's another recording."""
+
+    def keep_other_recording(decoration: re.Match[str]) -> str:
+        return decoration.group() if OTHER_RECORDING_WORDS & set(tokens(decoration.group())) else ""
+
+    main = _TITLE_DECORATION.sub(keep_other_recording, title).strip()
+    return main if tokens(main) else title
 
 
 class Playlists:
@@ -207,9 +220,7 @@ class Playlists:
 
     async def create(self, name: str) -> Playlist:
         playlist = Playlist(id=uuid.uuid4().hex, name=name.strip() or "New playlist")
-        async with self._lock:
-            self._playlists.append(playlist)
-            self._save()
+        await self._add(playlist)
         return playlist
 
     async def import_url(self, url: str) -> Playlist:
@@ -218,10 +229,8 @@ class Playlists:
             raise PlaylistImportError("That isn't a Spotify or YouTube playlist link.")
         fetched = await self._read(source)
         playlist = Playlist(id=uuid.uuid4().hex, name=fetched.name, source=source)
-        self._apply_source(playlist, fetched.tracks)
-        async with self._lock:
-            self._playlists.append(playlist)
-            self._save()
+        self._apply_source(playlist, fetched)
+        await self._add(playlist)
         self._resume_matching(playlist)
         return playlist
 
@@ -230,7 +239,13 @@ class Playlists:
         if source is None:
             raise PlaylistImportError("This playlist wasn't imported, so there's nothing to sync with.")
         fetched = await self._read(source)
-        playlist = await self._edit(playlist_id, lambda p: self._apply_source(p, fetched.tracks))
+
+        def apply(p: Playlist) -> None:
+            if not fetched.tracks and p.syncedIds:
+                raise PlaylistSourceUnavailable("The original playlist came back empty, so nothing was changed.")
+            self._apply_source(p, fetched)
+
+        playlist = await self._edit(playlist_id, apply)
         self._resume_matching(playlist)
         return playlist
 
@@ -242,8 +257,7 @@ class Playlists:
 
     async def delete(self, playlist_id: str) -> None:
         async with self._lock:
-            self._playlists = [p for p in self._playlists if p.id != playlist_id]
-            self._save()
+            self._commit([p for p in self._playlists if p.id != playlist_id])
         matcher = self._matchers.pop(playlist_id, None)
         if matcher is not None:
             matcher.cancel()
@@ -283,23 +297,24 @@ class Playlists:
     async def _read(self, source: PlaylistSource) -> SourcePlaylist:
         try:
             return await self._reader.read(source)
-        except PlaylistImportError:
+        except (PlaylistImportError, PlaylistSourceUnavailable):
             raise
         except Exception as exc:  # noqa: BLE001 - any fetch / parse failure is the source being unreadable
             log.warning("reading playlist %s failed: %s", source.url, exc)
             raise PlaylistSourceUnavailable(f"Couldn't read that playlist: {exc}") from exc
 
-    def _apply_source(self, playlist: Playlist, tracks: list[TrackResult]) -> None:
-        unique = list({t.id: t for t in tracks}.values())
+    def _apply_source(self, playlist: Playlist, source: SourcePlaylist) -> None:
         usable = self._usable_services()
 
         def new_entry(origin: TrackResult) -> PlaylistEntry:
-            if origin.service in usable:
-                return PlaylistEntry(id=uuid.uuid4().hex, track=origin, origin=origin)
-            return PlaylistEntry(id=uuid.uuid4().hex, origin=origin, status="matching")
+            entry = PlaylistEntry(id=uuid.uuid4().hex, origin=origin)
+            _start_matching(entry, origin, usable)
+            return entry
 
-        playlist.entries = merge_sync(playlist.entries, playlist.syncedIds, unique, new_entry)
-        playlist.syncedIds = [t.id for t in unique]
+        playlist.entries, playlist.syncedIds = merge_sync(playlist.entries, playlist.syncedIds, source, new_entry)
+        for entry in playlist.entries:
+            if entry.status == "unmatched" and entry.origin is not None:
+                _start_matching(entry, entry.origin, usable)
 
     def _resume_matching(self, playlist: Playlist) -> None:
         if playlist.id in self._matchers or not any(e.status == "matching" for e in playlist.entries):
@@ -336,12 +351,17 @@ class Playlists:
                 log.warning("could not save playlist %s", playlist_id, exc_info=True)
                 return
 
+    async def _add(self, playlist: Playlist) -> None:
+        async with self._lock:
+            self._commit([*self._playlists, playlist])
+
     async def _edit(self, playlist_id: str, change: Callable[[Playlist], None]) -> Playlist:
         async with self._lock:
-            playlist = self._find(playlist_id)
-            change(playlist)
-            self._save()
-        return playlist
+            edited = self._find(playlist_id).model_copy(deep=True)
+            change(edited)
+            edited.revision += 1
+            self._commit([edited if p.id == playlist_id else p for p in self._playlists])
+        return edited
 
     def _find(self, playlist_id: str) -> Playlist:
         for playlist in self._playlists:
@@ -351,8 +371,8 @@ class Playlists:
 
     def _load(self) -> list[Playlist]:
         try:
-            raw = self._path.read_text(encoding="utf-8")
-        except OSError:
+            raw = self._path.read_bytes()
+        except FileNotFoundError:
             return []
         try:
             return PlaylistsFile.model_validate_json(raw).playlists
@@ -362,11 +382,12 @@ class Playlists:
             os.replace(self._path, corrupt)
             return []
 
-    def _save(self) -> None:
+    def _commit(self, playlists: list[Playlist]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         scratch = self._path.with_suffix(".tmp")
-        scratch.write_text(PlaylistsFile(playlists=self._playlists).model_dump_json(indent=2), encoding="utf-8")
+        scratch.write_text(PlaylistsFile(playlists=playlists).model_dump_json(indent=2), encoding="utf-8")
         os.replace(scratch, self._path)
+        self._playlists = playlists
 
 
 def _entry(playlist: Playlist, entry_id: str) -> PlaylistEntry:
@@ -374,6 +395,13 @@ def _entry(playlist: Playlist, entry_id: str) -> PlaylistEntry:
         if entry.id == entry_id:
             return entry
     raise PlaylistNotFound(entry_id)
+
+
+def _start_matching(entry: PlaylistEntry, origin: TrackResult, usable_services: set[str]) -> None:
+    if origin.service in usable_services:
+        entry.track, entry.status = origin, "ready"
+    else:
+        entry.track, entry.status = None, "matching"
 
 
 def _settle_match(playlist: Playlist, entry_id: str, match: TrackResult | None) -> None:

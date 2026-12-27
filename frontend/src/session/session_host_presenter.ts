@@ -9,6 +9,7 @@ import { sessionLane } from 'src/net/backend_fetch';
 import type { TrackResult } from 'src/net/music_source_client';
 import { type Playlist, readyEntries } from 'src/net/playlists_client';
 import type { PlaylistsApi, PlaylistsPresenter } from 'src/playlists/playlists_presenter';
+import type { PlaylistsStore } from 'src/playlists/playlists_store';
 import type { QueueSource } from 'src/queue/prepare_song';
 import type { QueuePresenter } from 'src/queue/queue_presenter';
 import type { PlayedSong, QueueItem, QueueStore } from 'src/queue/queue_store';
@@ -18,6 +19,7 @@ import { toastStore } from 'src/ui/toasts/toasts';
 import { hostPath } from './app_route';
 import { createSession, type HostSession, SessionSocket, type SocketStatus } from './session_client';
 import {
+  answerableCommandSchema,
   type HostReply,
   type HostState,
   hostStateSchema,
@@ -46,21 +48,30 @@ export type SessionHostDeps = {
   appSettings: Pick<AppSettingsStore, 'vocalSurroundReverb'>;
   appSettingsPresenter: Pick<AppSettingsPresenter, 'setVocalSurroundReverb'>;
   searchTracks: SearchTracks;
-  playlists: Omit<PlaylistsApi, 'search'>;
+  playlistsApi: Omit<PlaylistsApi, 'search'>;
+  playlists: Pick<PlaylistsStore, 'changeCount'>;
   playlistsPresenter: Pick<PlaylistsPresenter, 'adopt' | 'forget'>;
 };
 
+type RequestSlots = { max: number; held: Set<AbortController> };
+
 const POSITION_PUBLISH_MS = 1000;
-const MAX_CONCURRENT_LOOKUPS = 3;
+const MAX_SERVICE_REQUESTS = 3;
+const MAX_LOCAL_REQUESTS = 10;
 const MAX_OFFERED_TRACKS = 500;
+// The relay drops frames over 1,000,000 characters without a word.
+const MAX_REPLY_CHARS = 900_000;
 
 export class SessionHostPresenter {
   private socket: SessionSocket | undefined;
   private restored = false;
   private disposed = false;
   private replacedSinceOpen = false;
-  private lookups = 0;
-  /** Search results sent to remotes, keyed by `sourceUrl`: with played songs, the only tracks a remote may add. */
+  private readonly serviceRequests: RequestSlots = { max: MAX_SERVICE_REQUESTS, held: new Set() };
+  private readonly localRequests: RequestSlots = { max: MAX_LOCAL_REQUESTS, held: new Set() };
+  /** Each remote's running search. */
+  private readonly searches = new Map<string, AbortController>();
+  /** Search results sent to remotes, keyed by `sourceUrl`. */
   private readonly offered = new Map<string, TrackResult>();
   private disposers: Array<() => void> = [];
 
@@ -70,7 +81,17 @@ export class SessionHostPresenter {
   ) {
     makeAutoObservable<
       this,
-      'store' | 'deps' | 'socket' | 'restored' | 'disposed' | 'replacedSinceOpen' | 'lookups' | 'offered' | 'disposers'
+      | 'store'
+      | 'deps'
+      | 'socket'
+      | 'restored'
+      | 'disposed'
+      | 'replacedSinceOpen'
+      | 'serviceRequests'
+      | 'localRequests'
+      | 'searches'
+      | 'offered'
+      | 'disposers'
     >(this, {
       store: false,
       deps: false,
@@ -78,7 +99,9 @@ export class SessionHostPresenter {
       restored: false,
       disposed: false,
       replacedSinceOpen: false,
-      lookups: false,
+      serviceRequests: false,
+      localRequests: false,
+      searches: false,
       offered: false,
       disposers: false,
     });
@@ -191,7 +214,14 @@ export class SessionHostPresenter {
     }
     if (frame.type !== 'command') return;
     const command = remoteCommandSchema.safeParse(frame.command);
-    if (command.success) this.run(command.data, frame.from);
+    if (command.success) {
+      this.run(command.data, frame.from);
+      return;
+    }
+    const refused = answerableCommandSchema.safeParse(frame.command);
+    if (refused.success) {
+      this.reply(frame.from, { kind: 'error', requestId: refused.data.requestId, message: "The host can't do that." });
+    }
   }
 
   /** A reloaded host picks its queue back up from what it last published. */
@@ -256,46 +286,51 @@ export class SessionHostPresenter {
       case 'search':
         void this.search(command.query, command.requestId, from);
         return;
-      case 'playlistRequest':
-        void this.playlistRequest(command.request, command.requestId, from);
+      case 'playlistRequest': {
+        const { request, requestId } = command;
+        const slots = request.kind === 'import' || request.kind === 'sync' ? this.serviceRequests : this.localRequests;
+        void this.answer(from, requestId, slots, () => this.runPlaylistRequest(request, requestId));
         return;
+      }
       case 'addFromPlaylist':
-        void this.addFromPlaylist(command.playlistId, command.entryIds);
+        void this.answer(from, command.requestId, this.localRequests, () => this.addFromPlaylist(command));
         return;
     }
   }
 
-  private search(query: string, requestId: number, to: string): Promise<void> {
-    return this.lookup(
-      to,
+  private async search(query: string, requestId: number, from: string): Promise<void> {
+    const replaced = this.searches.get(from);
+    if (replaced != null) {
+      replaced.abort();
+      this.serviceRequests.held.delete(replaced);
+    }
+    const controller = new AbortController();
+    this.searches.set(from, controller);
+    await this.answer(
+      from,
+      requestId,
+      this.serviceRequests,
       async () => {
-        const results = await this.deps.searchTracks(query);
+        const results = await this.deps.searchTracks(query, controller.signal);
         this.offer(results);
         return { kind: 'searchResults', requestId, results };
       },
-      (message) => ({ kind: 'searchError', requestId, message }),
+      controller,
     );
-  }
-
-  private playlistRequest(request: PlaylistRequest, requestId: number, to: string): Promise<void> {
-    return this.lookup(
-      to,
-      () => this.runPlaylistRequest(request, requestId),
-      (message) => ({ kind: 'playlistError', requestId, message }),
-    );
+    if (this.searches.get(from) === controller) this.searches.delete(from);
   }
 
   private async runPlaylistRequest(request: PlaylistRequest, requestId: number): Promise<HostReply> {
-    const { playlists: api, playlistsPresenter } = this.deps;
+    const { playlistsApi: api, playlistsPresenter } = this.deps;
     const changed = (playlist: Playlist): HostReply => {
       playlistsPresenter.adopt(playlist);
-      return { kind: 'playlist', requestId, playlist };
+      return playlistReply(requestId, playlist);
     };
     switch (request.kind) {
       case 'list':
         return { kind: 'playlists', requestId, playlists: await api.list() };
       case 'get':
-        return { kind: 'playlist', requestId, playlist: await api.get(request.id) };
+        return playlistReply(requestId, await api.get(request.id));
       case 'create':
         return changed(await api.create(request.name));
       case 'import':
@@ -325,43 +360,50 @@ export class SessionHostPresenter {
     return track;
   }
 
-  private async addFromPlaylist(playlistId: string, entryIds: string[]): Promise<void> {
-    if (this.lookups >= MAX_CONCURRENT_LOOKUPS) return;
-    this.lookups++;
-    let playlist: Playlist;
-    try {
-      playlist = await this.deps.playlists.get(playlistId);
-    } catch {
-      return;
-    } finally {
-      this.lookups--;
-    }
-    const wanted = new Set(entryIds);
+  private async addFromPlaylist({
+    playlistId,
+    entryIds,
+    requestId,
+  }: Extract<RemoteCommand, { kind: 'addFromPlaylist' }>): Promise<HostReply> {
+    const playlist = await this.deps.playlistsApi.get(playlistId);
     const room = MAX_REMOTE_QUEUE_LENGTH - this.deps.queue.items.length;
+    if (room <= 0) throw new Error('The queue is full.');
+    const wanted = new Set(entryIds);
     const sources = readyEntries(playlist)
       .filter((e) => wanted.has(e.id))
-      .slice(0, Math.max(0, room))
+      .slice(0, room)
       .map(({ track }): QueueSource => ({ kind: 'streaming', track }));
-    if (sources.length > 0) this.deps.queuePresenter.addAll(sources);
+    this.deps.queuePresenter.addAll(sources);
+    return { kind: 'queued', requestId, count: sources.length };
   }
 
-  private async lookup(
+  private async answer(
     to: string,
+    requestId: number,
+    slots: RequestSlots,
     run: () => Promise<HostReply>,
-    failure: (message: string) => HostReply,
+    controller = new AbortController(),
   ): Promise<void> {
-    if (this.lookups >= MAX_CONCURRENT_LOOKUPS) {
-      this.reply(to, failure('The host is busy. Try again.'));
+    if (slots.held.size >= slots.max) {
+      this.reply(to, { kind: 'error', requestId, message: 'The host is busy. Try again.' });
       return;
     }
-    this.lookups++;
+    slots.held.add(controller);
     let reply: HostReply;
     try {
       reply = await run();
     } catch (err) {
-      reply = failure(err instanceof Error ? err.message : String(err));
+      reply = { kind: 'error', requestId, message: err instanceof Error ? err.message : String(err) };
     } finally {
-      this.lookups--;
+      slots.held.delete(controller);
+    }
+    if (controller.signal.aborted) return;
+    if (reply.kind === 'playlist' && JSON.stringify(reply).length > MAX_REPLY_CHARS) {
+      reply = {
+        kind: 'error',
+        requestId,
+        message: 'This playlist is too big for a phone to open. Use it on the host.',
+      };
     }
     this.reply(to, reply);
   }
@@ -419,8 +461,17 @@ export class SessionHostPresenter {
       history: queue.history.map(toRemotePlayed),
       waitingForId: queue.waitingFor?.id,
       canSkip: queue.canSkip,
+      playlistsRevision: this.deps.playlists.changeCount,
     };
   }
+}
+
+/** Leaves out an origin that's the very song that plays, which most of a long playlist's are. */
+function playlistReply(requestId: number, playlist: Playlist): HostReply {
+  const entries = playlist.entries.map((e) =>
+    e.status === 'ready' && e.origin?.sourceUrl === e.track.sourceUrl ? { ...e, origin: null } : e,
+  );
+  return { kind: 'playlist', requestId, playlist: { ...playlist, entries } };
 }
 
 function toRemoteItem(item: QueueItem): RemoteQueueItem {

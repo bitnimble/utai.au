@@ -5,6 +5,7 @@ import type { ServiceInfo } from 'src/net/music_source_client';
 import { appSettingsPresenter, appSettingsStore } from 'src/settings/app_settings_presenter';
 import { MAX_DOWNLOAD_AHEAD, MIN_DOWNLOAD_AHEAD } from 'src/settings/app_settings_store';
 import { Checkbox } from 'src/ui/checkbox/checkbox';
+import { NumberStepper } from 'src/ui/number_stepper/number_stepper';
 import { MusicSourcePresenterContext, MusicSourceStoreContext } from './music_source_contexts';
 import type { MusicSourcePresenter } from './music_source_presenter';
 import styles from './music_sources_settings.module.css';
@@ -52,28 +53,20 @@ export const MusicSourcesSettings = observer(function MusicSourcesSettings() {
 });
 
 const DownloadAheadOption = observer(function DownloadAheadOption() {
-  const count = appSettingsStore.downloadAhead;
   return (
-    <label className={styles.downloadAhead}>
+    <div className={styles.downloadAhead}>
       Download and prepare up to
-      <input
-        key={count}
-        type="number"
-        className={styles.countField}
+      <NumberStepper
+        value={appSettingsStore.downloadAhead}
+        onChange={(count) => appSettingsPresenter.setDownloadAhead(count)}
+        step={1}
+        precision={0}
         min={MIN_DOWNLOAD_AHEAD}
         max={MAX_DOWNLOAD_AHEAD}
-        defaultValue={count}
-        onBlur={(e) => {
-          appSettingsPresenter.setDownloadAhead(e.target.valueAsNumber);
-          e.target.value = String(appSettingsStore.downloadAhead);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') e.currentTarget.blur();
-        }}
-        data-testid="music-download-ahead"
+        ariaLabel="Queued songs to download and prepare ahead"
       />
       queued songs ahead
-    </label>
+    </div>
   );
 });
 

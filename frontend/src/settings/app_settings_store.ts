@@ -102,7 +102,6 @@ export class AppSettingsStore {
   /** Shader drawn over the native backing video. */
   videoEffect: VideoEffect = 'none';
 
-  /** How many upcoming songs the queue downloads and prepares ahead of playback. */
   downloadAhead: number = DEFAULT_DOWNLOAD_AHEAD;
 
   constructor() {

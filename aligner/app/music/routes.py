@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from app.config import settings
 from app.song_cache import held_download, is_valid_song_id
 
-from .facade import MusicFacade, content_type_for_path
+from .facade import MusicFacade, SearchFailed, content_type_for_path
 from .fetch_jobs import FetchJobs
 from .models import (
     AddAccountRequest,
@@ -70,7 +70,7 @@ def get_playlists() -> Playlists:
             settings.playlists_path,
             WebSourceReader(_get_youtube_music()),
             facade.search,
-            lambda: {s.id for s in facade.services() if s.configured},
+            facade.configured_services,
         )
     return _playlists
 
@@ -170,7 +170,10 @@ async def remove_account(uuid: str) -> dict[str, bool]:
 
 @router.get("/search", response_model=SearchResponse)
 async def search(q: str = Query(default="")) -> SearchResponse:
-    return SearchResponse(results=await get_facade().search(q))
+    try:
+        return SearchResponse(results=await get_facade().search(q))
+    except SearchFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.post("/fetch")
@@ -234,7 +237,9 @@ def _playlist_errors() -> Generator[None]:
 async def list_playlists() -> PlaylistsResponse:
     return PlaylistsResponse(
         playlists=[
-            PlaylistSummary(id=p.id, name=p.name, source=p.source, songCount=len(p.entries))
+            PlaylistSummary(
+                id=p.id, name=p.name, source=p.source, songCount=len(p.entries), revision=p.revision
+            )
             for p in get_playlists().all()
         ]
     )

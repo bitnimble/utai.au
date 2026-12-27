@@ -2,6 +2,7 @@ import { makeAutoObservable, reaction } from 'mobx';
 import { isBackendUnreachable } from 'src/net/backend_fetch';
 import type { TrackResult } from 'src/net/music_source_client';
 import {
+  entrySong,
   type Playlist,
   type PlaylistEntry,
   type PlaylistSummary,
@@ -10,7 +11,7 @@ import {
   summarize,
 } from 'src/net/playlists_client';
 import { toastStore } from 'src/ui/toasts/toasts';
-import type { PickTarget, PlaylistsStore } from './playlists_store';
+import type { PickTarget, PlaylistsStore, SongPicker } from './playlists_store';
 
 export type PlaylistsApi = {
   list: () => Promise<PlaylistSummary[]>;
@@ -35,35 +36,36 @@ export class PlaylistsPresenter {
   private pickController: AbortController | undefined;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private refreshing = false;
-  private requestSeq = 0;
-  private appliedSeq = 0;
+  private latestLoad = 0;
   private disposers: Array<() => void> = [];
 
+  /** `changedElsewhere` is observed: once loaded from, a new value reloads the playlists, undefined doesn't. */
   constructor(
     private readonly store: PlaylistsStore,
     private readonly api: PlaylistsApi,
     private readonly onQueue: QueuePlaylistSongs,
+    private readonly changedElsewhere: () => number | undefined = () => undefined,
   ) {
     makeAutoObservable<
       this,
       | 'store'
       | 'api'
       | 'onQueue'
+      | 'changedElsewhere'
       | 'pickController'
       | 'pollTimer'
       | 'refreshing'
-      | 'requestSeq'
-      | 'appliedSeq'
+      | 'latestLoad'
       | 'disposers'
     >(this, {
       store: false,
       api: false,
       onQueue: false,
+      changedElsewhere: false,
       pickController: false,
       pollTimer: false,
       refreshing: false,
-      requestSeq: false,
-      appliedSeq: false,
+      latestLoad: false,
       disposers: false,
     });
   }
@@ -76,6 +78,9 @@ export class PlaylistsPresenter {
         { fireImmediately: true },
       ),
       () => this.pollWhileMatching(undefined),
+      reaction(this.changedElsewhere, (change) => {
+        if (change != null && this.latestLoad > 0) void this.load();
+      }),
     );
   }
 
@@ -86,26 +91,39 @@ export class PlaylistsPresenter {
   }
 
   async load(): Promise<void> {
-    const openId = this.store.openId;
-    if (openId != null) void this.refresh(openId);
+    const load = ++this.latestLoad;
     try {
-      this.setSummaries(await this.api.list());
+      let summaries: PlaylistSummary[];
+      let changeCount: number;
+      do {
+        changeCount = this.store.changeCount;
+        summaries = await this.api.list();
+        // A playlist that changed meanwhile may be missing its change from this list.
+      } while (changeCount !== this.store.changeCount);
+      if (load === this.latestLoad) this.showSummaries(summaries);
     } catch (err) {
-      report('load playlists', err);
+      if (load === this.latestLoad) report('load playlists', err);
     }
   }
 
   adopt(playlist: Playlist): void {
-    if (this.store.openId === playlist.id) this.store.open = playlist;
+    const { openId, openPlaylist } = this.store;
+    if (openId === playlist.id && (openPlaylist == null || playlist.revision > openPlaylist.revision)) {
+      this.store.openPlaylist = playlist;
+    }
+    const listed = this.store.summaries.find((p) => p.id === playlist.id);
+    if (listed != null && listed.revision >= playlist.revision) return;
     const summary = summarize(playlist);
-    const known = this.store.summaries.some((p) => p.id === playlist.id);
-    this.store.summaries = known
-      ? this.store.summaries.map((p) => (p.id === playlist.id ? summary : p))
-      : [...this.store.summaries, summary];
+    this.store.summaries =
+      listed == null
+        ? [...this.store.summaries, summary]
+        : this.store.summaries.map((p) => (p === listed ? summary : p));
+    this.store.changeCount++;
   }
 
   forget(id: string): void {
     this.store.summaries = this.store.summaries.filter((p) => p.id !== id);
+    this.store.changeCount++;
     if (this.store.openId === id) this.close();
   }
 
@@ -117,37 +135,38 @@ export class PlaylistsPresenter {
     const url = this.store.importUrl.trim();
     if (url.length === 0 || this.store.importing) return;
     this.store.importing = true;
+    let imported: Playlist | undefined;
     try {
-      const playlist = await this.api.importUrl(url);
-      this.showNew(playlist);
-      this.clearImport();
-      toastStore.showSuccess(`Imported ${playlist.name} (${playlist.entries.length} songs).`, {
-        testId: 'playlist-imported',
-      });
+      imported = await this.api.importUrl(url);
     } catch (err) {
       report('import that playlist', err);
-    } finally {
-      this.finishImport();
     }
+    this.finishImport(imported);
   }
 
   async create(): Promise<void> {
+    if (this.store.creating) return;
+    this.store.creating = true;
+    let created: Playlist | undefined;
     try {
-      this.showNew(await this.api.create('New playlist'));
+      created = await this.api.create('New playlist');
     } catch (err) {
       report('create a playlist', err);
     }
+    this.finishCreate(created);
   }
 
   open(id: string): void {
-    this.showOpen(id);
-    void this.refresh(id, true);
+    this.cancelPick();
+    this.store.openId = id;
+    this.store.openPlaylist = undefined;
+    void this.refresh(id);
   }
 
   close(): void {
-    this.store.openId = undefined;
-    this.store.open = undefined;
     this.cancelPick();
+    this.store.openId = undefined;
+    this.store.openPlaylist = undefined;
   }
 
   async rename(name: string): Promise<void> {
@@ -172,7 +191,7 @@ export class PlaylistsPresenter {
     if (playlist?.source == null || this.store.syncing) return;
     this.store.syncing = true;
     if (await this.edit('sync the playlist', () => this.api.sync(playlist.id))) {
-      toastStore.showSuccess(`Synced ${playlist.name}.`, { testId: 'playlist-synced' });
+      toastStore.showSuccess(`Synced ${playlist.name}.`);
     }
     this.finishSync();
   }
@@ -194,17 +213,16 @@ export class PlaylistsPresenter {
 
   queueAll(): void {
     const playlist = this.store.openPlaylist;
-    const entries = playlist == null ? [] : readyEntries(playlist);
-    if (playlist != null && entries.length > 0) this.onQueue(playlist, entries);
+    if (playlist != null) this.onQueue(playlist, readyEntries(playlist));
   }
 
   startPick(target: PickTarget): void {
     this.pickController?.abort();
     const entry =
       target.kind === 'replace' ? this.store.openPlaylist?.entries.find((e) => e.id === target.entryId) : undefined;
-    const song = entry?.origin ?? entry?.track;
+    const song = entry && entrySong(entry);
     const query = song == null ? '' : `${song.artists.split(',')[0].trim()} ${song.title}`.trim();
-    this.store.picker = { target, query, phase: { kind: 'idle' }, results: [] };
+    this.store.picker = { target, query, phase: { kind: 'idle' }, results: [], saving: false };
     if (query.length > 0) void this.searchPick();
   }
 
@@ -231,13 +249,17 @@ export class PlaylistsPresenter {
 
   async pick(track: TrackResult): Promise<void> {
     const id = this.store.openId;
-    const target = this.store.picker?.target;
-    if (id == null || target == null) return;
+    const picker = this.store.picker;
+    if (id == null || picker == null || picker.saving) return;
+    const { target } = picker;
+    this.updatePicker({ saving: true });
     const picked =
       target.kind === 'add'
         ? await this.edit('add the song', () => this.api.addTrack(id, track))
         : await this.edit('change the song', () => this.api.replaceTrack(id, target.entryId, track));
-    if (picked && this.store.picker?.target === target) this.cancelPick();
+    if (this.store.picker?.target !== target) return;
+    if (picked) this.cancelPick();
+    else this.updatePicker({ saving: false });
   }
 
   cancelPick(): void {
@@ -247,28 +269,33 @@ export class PlaylistsPresenter {
 
   private pollWhileMatching(id: string | undefined): void {
     clearInterval(this.pollTimer);
-    this.pollTimer = id == null ? undefined : setInterval(() => void this.refresh(id), MATCH_POLL_MS);
+    this.pollTimer =
+      id == null
+        ? undefined
+        : setInterval(() => {
+            if (!this.refreshing) void this.refresh(id);
+          }, MATCH_POLL_MS);
   }
 
-  private async refresh(id: string, reportFailure = false): Promise<void> {
-    if (this.refreshing && !reportFailure) return;
+  private async refresh(id: string): Promise<void> {
     this.refreshing = true;
-    const seq = ++this.requestSeq;
     try {
       const playlist = await this.api.get(id);
-      if (this.store.openId === id) this.applyResponse(seq, playlist);
+      if (this.store.openId === id) this.adopt(playlist);
     } catch (err) {
-      // A failed poll is retried by the next one.
-      if (reportFailure) report('open the playlist', err);
+      // One already showing stays up; its next poll or change tries again.
+      if (this.store.openId === id && this.store.openPlaylist == null) {
+        this.close();
+        report('open the playlist', err);
+      }
     } finally {
       this.refreshing = false;
     }
   }
 
   private async edit(what: string, run: () => Promise<Playlist>): Promise<boolean> {
-    const seq = ++this.requestSeq;
     try {
-      this.applyResponse(seq, await run());
+      this.adopt(await run());
       return true;
     } catch (err) {
       report(what, err);
@@ -276,43 +303,39 @@ export class PlaylistsPresenter {
     }
   }
 
-  private applyResponse(seq: number, playlist: Playlist): void {
-    // A response to an older request would undo a newer edit already shown.
-    if (seq < this.appliedSeq) return;
-    this.appliedSeq = seq;
-    this.adopt(playlist);
-  }
-
-  private showNew(playlist: Playlist): void {
-    this.showOpen(playlist.id);
-    this.adopt(playlist);
-  }
-
-  private showOpen(id: string): void {
-    this.cancelPick();
-    this.store.openId = id;
-    if (this.store.open?.id !== id) this.store.open = undefined;
-  }
-
-  private updatePicker(patch: Partial<Omit<NonNullable<PlaylistsStore['picker']>, 'target'>>): void {
-    if (this.store.picker != null) this.store.picker = { ...this.store.picker, ...patch };
-  }
-
-  private setSummaries(summaries: PlaylistSummary[]): void {
+  private showSummaries(summaries: PlaylistSummary[]): void {
     this.store.summaries = summaries;
     this.store.loaded = true;
+    const { openId, openPlaylist } = this.store;
+    if (openId == null) return;
+    const listed = summaries.find((p) => p.id === openId);
+    if (listed == null) this.close();
+    else if (openPlaylist != null && openPlaylist.revision !== listed.revision) void this.refresh(openId);
   }
 
-  private clearImport(): void {
-    this.store.importUrl = '';
-  }
-
-  private finishImport(): void {
+  private finishImport(imported: Playlist | undefined): void {
     this.store.importing = false;
+    if (imported == null) return;
+    this.store.importUrl = '';
+    // Not over another playlist opened while this one was importing.
+    if (this.store.openId == null) this.store.openId = imported.id;
+    this.adopt(imported);
+    toastStore.showSuccess(`Imported ${imported.name} (${imported.entries.length} songs).`);
+  }
+
+  private finishCreate(created: Playlist | undefined): void {
+    this.store.creating = false;
+    if (created == null) return;
+    if (this.store.openId == null) this.store.openId = created.id;
+    this.adopt(created);
   }
 
   private finishSync(): void {
     this.store.syncing = false;
+  }
+
+  private updatePicker(patch: Partial<Omit<SongPicker, 'target'>>): void {
+    if (this.store.picker != null) this.store.picker = { ...this.store.picker, ...patch };
   }
 }
 

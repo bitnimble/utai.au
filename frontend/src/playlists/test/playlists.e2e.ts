@@ -25,11 +25,12 @@ const pending = (id: string, title: string, status: 'matching' | 'unmatched'): R
   origin: track(id, title, 'spotify'),
 });
 
-const playlist = (entries: Array<Record<string, unknown>>): Record<string, unknown> => ({
+const playlist = (revision: number, entries: Array<Record<string, unknown>>): Record<string, unknown> => ({
   id: 'p1',
   name: 'Road Trip',
   source: { service: 'spotify', id: 'x', url: 'https://open.spotify.com/playlist/x' },
   entries,
+  revision,
 });
 
 type UtaiWindow = { utai?: { queue?: { items?: Array<{ title: string }> } } };
@@ -50,20 +51,24 @@ test('playlists: imports a playlist, finishes its matches, fixes one by hand, sy
     if (path === 'playlists/import') {
       expect(request.postDataJSON()).toEqual({ url: 'https://open.spotify.com/playlist/x' });
       return route.fulfill({
-        json: playlist([ready('a', 'Alpha'), pending('b', 'Bravo', 'matching'), pending('c', 'Charlie', 'unmatched')]),
+        json: playlist(1, [
+          ready('a', 'Alpha'),
+          pending('b', 'Bravo', 'matching'),
+          pending('c', 'Charlie', 'unmatched'),
+        ]),
       });
     }
     if (path === 'playlists/p1' && method === 'GET') {
       matched = true;
       return route.fulfill({
-        json: playlist([ready('a', 'Alpha'), ready('b', 'Bravo'), pending('c', 'Charlie', 'unmatched')]),
+        json: playlist(2, [ready('a', 'Alpha'), ready('b', 'Bravo'), pending('c', 'Charlie', 'unmatched')]),
       });
     }
     if (path === 'search') return route.fulfill({ json: { results: [track('yt-c', 'Charlie (Live)')] } });
     if (path === 'playlists/p1/entries/e-c/track') {
       replaced = request.postDataJSON();
       return route.fulfill({
-        json: playlist([
+        json: playlist(3, [
           ready('a', 'Alpha'),
           ready('b', 'Bravo'),
           { id: 'e-c', status: 'ready', track: track('yt-c', 'Charlie (Live)'), origin: track('c', 'Charlie', 'spotify') },
@@ -72,7 +77,7 @@ test('playlists: imports a playlist, finishes its matches, fixes one by hand, sy
     }
     if (path === 'playlists/p1/sync') {
       return route.fulfill({
-        json: playlist([
+        json: playlist(4, [
           ready('a', 'Alpha'),
           ready('d', 'Delta'),
           ready('b', 'Bravo'),
@@ -101,8 +106,8 @@ test('playlists: imports a playlist, finishes its matches, fixes one by hand, sy
 
   await page.getByTestId('playlist-entry-menu').nth(2).click();
   await page.getByTestId('playlist-entry-change').click();
-  await expect(page.getByTestId('playlist-pick-input')).toHaveValue('Band Charlie');
-  await page.getByTestId('playlist-pick-result-yt-c').click();
+  await expect(page.getByTestId('music-search-input')).toHaveValue('Band Charlie');
+  await page.getByTestId('music-search-result-yt-c').click();
   await expect(statuses.nth(2)).toContainText('Plays Charlie (Live)');
   expect(replaced).toEqual({ track: { ...track('yt-c', 'Charlie (Live)'), album: null, coverUrl: null } });
 

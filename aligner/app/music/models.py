@@ -107,7 +107,7 @@ EntryStatus = Literal["ready", "matching", "unmatched"]
 
 class PlaylistEntry(BaseModel):
     id: str
-    # What plays. Set iff `status` is "ready".
+    # Set iff `status` is "ready".
     track: TrackResult | None = None
     # The source playlist's own track (its `id` keys sync); None for a song added here.
     origin: TrackResult | None = None
@@ -122,6 +122,8 @@ class Playlist(BaseModel):
     # The source's track ids as of the last import / sync: one that's still there
     # but missing here was removed here, so a sync doesn't bring it back.
     syncedIds: list[str] = Field(default_factory=list)
+    # Goes up with every change, so clients can tell which of two responses is newer.
+    revision: int = 0
 
 
 class PlaylistsFile(BaseModel):
@@ -133,6 +135,7 @@ class PlaylistSummary(BaseModel):
     name: str
     source: PlaylistSource | None = None
     songCount: int
+    revision: int
 
 
 class PlaylistsResponse(BaseModel):

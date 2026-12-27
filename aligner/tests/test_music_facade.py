@@ -19,6 +19,7 @@ from app.config import settings
 from app.music import facade as facade_module
 from app.music.facade import (
     MusicFacade,
+    SearchFailed,
     _find_queue_item,
     _normalize_results,
     _opt_seconds,
@@ -262,6 +263,22 @@ def test_search_seeds_missing_anonymous_account(tmp_path):
     # Already seeded on a second search -> no extra restart.
     asyncio.run(facade.search("hello"))
     assert client.restarted == 1
+
+
+class DownYoutubeMusic(FakeYoutubeMusic):
+    async def search(self, query: str) -> list[TrackResult]:
+        raise ConnectionError("offline")
+
+
+def test_search_fails_only_when_every_service_does(tmp_path):
+    client = FakeClient()
+    client.search_by_index = {0: [_track_item("t", "tidal")]}
+    tidal = FakePool([{"service": "tidal", "uuid": "t"}])
+    results = asyncio.run(_facade(tmp_path, client, tidal, DownYoutubeMusic()).search("hello"))
+    assert [r.service for r in results] == ["tidal"]
+
+    with pytest.raises(SearchFailed):
+        asyncio.run(_facade(tmp_path, FakeClient(), FakePool(), DownYoutubeMusic()).search("hello"))
 
 
 def test_search_empty_query_short_circuits(tmp_path):

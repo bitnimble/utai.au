@@ -2,7 +2,7 @@
  * Resolves a playable URL for the muted karaoke backing video, bypassing the
  * YouTube IFrame embed (which refuses embedding-disabled uploads): the `<video>`
  * points straight at the backend's `/video/{id}` endpoint, which serves its disk
- * cache, or 404s for a video that wasn't downloaded when its song was queued.
+ * cache, or 404s for a video that wasn't downloaded with its song.
  */
 
 import { resolveBackendUrl } from 'src/net/backend_fetch';

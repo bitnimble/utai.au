@@ -1,4 +1,9 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test';
+import { runInAction } from 'mobx';
+import type { TrackResult } from 'src/net/music_source_client';
+import type { Playlist, ReadyEntry } from 'src/net/playlists_client';
+import { toastStore } from 'src/ui/toasts/toasts';
+import { hostPlaylistsApi } from '../remote/host_playlists_api';
 import { RemotePresenter } from '../remote/remote_presenter';
 import { RemoteStore } from '../remote/remote_store';
 import { SessionSocket, type SocketStatus } from '../session_client';
@@ -18,6 +23,9 @@ const presenters: RemotePresenter[] = [];
 afterEach(() => {
   for (const presenter of presenters.splice(0)) presenter.dispose();
   mock.restore();
+  runInAction(() => {
+    toastStore.toasts = [];
+  });
 });
 
 function connectedRemote(): Harness {
@@ -106,6 +114,74 @@ test('the socket dropping drops every drag', () => {
   presenter.setVolume(0.6);
   status('connecting');
   expect(store.drafts.size).toBe(0);
+});
+
+const SONG: TrackResult = {
+  id: 't1',
+  service: 'deezer',
+  title: 'Alpha',
+  artists: 'Band',
+  sourceUrl: 'u1',
+  uploaderTitled: false,
+};
+
+const entries = (count: number): ReadyEntry[] =>
+  Array.from({ length: count }, (_, i) => ({ id: `e${i}`, status: 'ready', track: SONG, origin: null }));
+
+const playlist = (count: number): Playlist => ({
+  id: 'p1',
+  name: 'Road Trip',
+  source: null,
+  entries: entries(count),
+  revision: 1,
+});
+
+const toastMessages = (): string[] => toastStore.toasts.map((t) => String(t.message));
+
+test.each([
+  ['the host goes', ({ frame }: Harness) => frame({ type: 'host', connected: false })],
+  ['the socket drops', ({ status }: Harness) => status('connecting')],
+])('a request waiting for its answer fails when %s', async (_name, disconnect) => {
+  const remote = connectedRemote();
+  const listing = hostPlaylistsApi(remote.presenter).list();
+  disconnect(remote);
+  await expect(listing).rejects.toThrow('Lost the connection to the host.');
+});
+
+test('a request the host refuses fails with its reason', async () => {
+  const { presenter, sent, frame } = connectedRemote();
+  const syncing = hostPlaylistsApi(presenter).sync('p1');
+  frame({ type: 'reply', reply: { kind: 'error', requestId: sent[0].requestId, message: 'No such playlist.' } });
+  await expect(syncing).rejects.toThrow('No such playlist.');
+});
+
+test('only the latest search shows', async () => {
+  const { store, presenter, sent, frame } = connectedRemote();
+  presenter.setQuery('first');
+  const first = presenter.search();
+  presenter.setQuery('second');
+  const second = presenter.search();
+  frame({ type: 'reply', reply: { kind: 'searchResults', requestId: sent[0].requestId, results: [] } });
+  await first;
+  expect(store.searchPhase).toEqual({ kind: 'searching' });
+  frame({ type: 'reply', reply: { kind: 'searchResults', requestId: sent[1].requestId, results: [SONG] } });
+  await second;
+  expect(store.results.map((r) => r.id)).toEqual(['t1']);
+});
+
+test.each([
+  [1, { kind: 'queued', count: 1 }, 'Added Alpha to the queue.'],
+  [3, { kind: 'queued', count: 3 }, 'Added 3 songs to the queue.'],
+  [3, { kind: 'queued', count: 2 }, 'Added 2 of 3 songs to the queue.'],
+  [3, { kind: 'queued', count: 0 }, 'Nothing added: Road Trip has changed on the host.'],
+  [3, { kind: 'error', message: 'The queue is full.' }, 'Could not add to the queue: The queue is full.'],
+])('queueing %i songs from a playlist reports what the host did: %o', async (count, reply, toast) => {
+  const { presenter, sent, frame } = connectedRemote();
+  const adding = presenter.addFromPlaylist(playlist(count), entries(count));
+  expect(toastMessages()).toEqual([]);
+  frame({ type: 'reply', reply: { ...reply, requestId: sent[0].requestId } });
+  await adding;
+  expect(toastMessages()).toEqual([toast]);
 });
 
 test('switching tabs releases a drag whose slider just unmounted', () => {

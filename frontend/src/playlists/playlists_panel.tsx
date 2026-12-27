@@ -8,13 +8,18 @@ import {
   Plus,
   RefreshCw,
   Replace,
-  Search,
   Trash2,
 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import React from 'react';
-import { formatDuration, ResultSummary, serviceLabel } from 'src/music_source/music_search_panel';
-import type { Playlist, PlaylistEntry } from 'src/net/playlists_client';
+import { formatDuration, SearchForm, SearchResults, serviceLabel } from 'src/music_source/music_search_panel';
+import {
+  entrySong,
+  MAX_PLAYLIST_NAME_CHARS,
+  MAX_PLAYLIST_URL_CHARS,
+  type Playlist,
+  type PlaylistEntry,
+} from 'src/net/playlists_client';
 import { ActionMenuItem, DropdownButton } from 'src/ui/dropdown/dropdown';
 import { ConfirmModal } from 'src/ui/modal/modal';
 import { ScoreSpinner } from 'src/ui/score_spinner/score_spinner';
@@ -22,7 +27,6 @@ import { Spinner } from 'src/ui/spinner/spinner';
 import { PlaylistsPresenterContext, PlaylistsStoreContext } from './playlists_contexts';
 import type { SongPicker } from './playlists_store';
 import styles from './playlists_panel.module.css';
-
 
 export const PlaylistsPanel = observer(function PlaylistsPanel() {
   const store = React.useContext(PlaylistsStoreContext)!;
@@ -37,7 +41,7 @@ export const PlaylistsPanel = observer(function PlaylistsPanel() {
     return (
       <div className={styles.panel}>
         <header className={styles.detailHeader}>
-          <BackButton label="Back to playlists" onClick={() => presenter.close()} testId="playlist-back" />
+          <BackButton label="Back to playlists" onClick={() => presenter.close()} />
         </header>
         <div className={styles.placeholder}>
           <ScoreSpinner label="Loading" />
@@ -49,16 +53,8 @@ export const PlaylistsPanel = observer(function PlaylistsPanel() {
   return <PlaylistDetail playlist={playlist} />;
 });
 
-const BackButton = ({
-  label,
-  onClick,
-  testId,
-}: {
-  label: string;
-  onClick: () => void;
-  testId: string;
-}): React.ReactElement => (
-  <button type="button" className={styles.iconButton} onClick={onClick} aria-label={label} data-testid={testId}>
+const BackButton = ({ label, onClick }: { label: string; onClick: () => void }): React.ReactElement => (
+  <button type="button" className={styles.iconButton} onClick={onClick} aria-label={label}>
     <ArrowLeft size={16} aria-hidden="true" />
   </button>
 );
@@ -67,7 +63,7 @@ const PlaylistList = observer(function PlaylistList() {
   const store = React.useContext(PlaylistsStoreContext)!;
   const presenter = React.useContext(PlaylistsPresenterContext)!;
   return (
-    <div className={styles.panel} data-testid="playlists">
+    <div className={styles.panel}>
       <form
         className={styles.form}
         onSubmit={(e) => {
@@ -80,6 +76,7 @@ const PlaylistList = observer(function PlaylistList() {
           className={styles.field}
           value={store.importUrl}
           onChange={(e) => presenter.setImportUrl(e.target.value)}
+          maxLength={MAX_PLAYLIST_URL_CHARS}
           placeholder="Spotify or YouTube playlist link"
           aria-label="Playlist link to import"
           data-testid="playlist-import-input"
@@ -124,8 +121,8 @@ const PlaylistList = observer(function PlaylistList() {
         <button
           type="button"
           className={styles.secondaryButton}
+          disabled={store.creating}
           onClick={() => void presenter.create()}
-          data-testid="playlist-create"
         >
           <Plus size={14} aria-hidden="true" />
           New playlist
@@ -141,13 +138,14 @@ const PlaylistDetail = observer(function PlaylistDetail({ playlist }: { playlist
   const [confirmingDelete, setConfirmingDelete] = React.useState(false);
   const playable = playlist.entries.some((e) => e.track != null);
   return (
-    <div className={styles.panel} data-testid="playlist">
+    <div className={styles.panel}>
       <header className={styles.detailHeader}>
-        <BackButton label="Back to playlists" onClick={() => presenter.close()} testId="playlist-back" />
+        <BackButton label="Back to playlists" onClick={() => presenter.close()} />
         <input
           key={`${playlist.id}:${playlist.name}`}
-          className={styles.nameField}
+          className={styles.field}
           defaultValue={playlist.name}
+          maxLength={MAX_PLAYLIST_NAME_CHARS}
           aria-label="Playlist name"
           onBlur={(e) => {
             if (e.target.value.trim().length === 0) e.target.value = playlist.name;
@@ -212,7 +210,7 @@ const PlaylistDetail = observer(function PlaylistDetail({ playlist }: { playlist
         )}
       </div>
       {playlist.entries.length === 0 ? (
-        <p className={styles.empty} data-testid="playlist-empty">
+        <p className={styles.empty}>
           No songs yet. Add one with Add song.
         </p>
       ) : (
@@ -250,14 +248,14 @@ const EntryRow = observer(function EntryRow({
   last: boolean;
 }) {
   const presenter = React.useContext(PlaylistsPresenterContext)!;
-  const song = entry.origin ?? entry.track;
+  const song = entrySong(entry);
   return (
-    <li className={styles.entry} data-testid="playlist-entry">
+    <li className={styles.entry}>
       <div className={styles.rowText}>
         <span className={styles.entryTitle} data-testid="playlist-entry-title">
-          {song?.title}
+          {song.title}
         </span>
-        {song?.artists && <span className={styles.entryArtist}>{song.artists}</span>}
+        {song.artists && <span className={styles.entryArtist}>{song.artists}</span>}
         <EntryStatus entry={entry} />
       </div>
       <button
@@ -265,7 +263,7 @@ const EntryRow = observer(function EntryRow({
         className={styles.iconButton}
         disabled={entry.track == null}
         onClick={() => presenter.queueEntry(entry)}
-        aria-label={`Add ${song?.title ?? 'this song'} to the queue`}
+        aria-label={`Add ${song.title} to the queue`}
         title="Add to the queue"
         data-testid="playlist-entry-queue"
       >
@@ -274,7 +272,7 @@ const EntryRow = observer(function EntryRow({
       <DropdownButton
         label={<EllipsisVertical size={14} aria-hidden="true" />}
         className={styles.iconButton}
-        title={`More actions for ${song?.title ?? 'this song'}`}
+        title={`More actions for ${song.title}`}
         testId="playlist-entry-menu"
       >
         {(close) => (
@@ -361,87 +359,30 @@ const SongPickerView = observer(function SongPickerView({
   const presenter = React.useContext(PlaylistsPresenterContext)!;
   const { target } = picker;
   const replacing = target.kind === 'replace' ? playlist.entries.find((e) => e.id === target.entryId) : undefined;
-  const replacingSong = replacing?.origin ?? replacing?.track;
-  const searching = picker.phase.kind === 'searching';
   return (
-    <div className={styles.panel} data-testid="playlist-picker">
+    <div className={styles.panel}>
       <header className={styles.detailHeader}>
-        <BackButton
-          label={`Back to ${playlist.name}`}
-          onClick={() => presenter.cancelPick()}
-          testId="playlist-pick-cancel"
-        />
+        <BackButton label={`Back to ${playlist.name}`} onClick={() => presenter.cancelPick()} />
         <span className={styles.title}>
-          {replacingSong == null ? `Add a song to ${playlist.name}` : `Change ${replacingSong.title}`}
+          {replacing == null ? `Add a song to ${playlist.name}` : `Change ${entrySong(replacing).title}`}
         </span>
       </header>
-      <form
-        className={styles.form}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void presenter.searchPick();
-        }}
-      >
-        <input
-          type="text"
-          className={styles.field}
-          value={picker.query}
-          onChange={(e) => presenter.setPickQuery(e.target.value)}
-          placeholder="Search songs"
-          aria-label="Search query"
-          autoFocus
-          data-testid="playlist-pick-input"
-        />
-        <button
-          type="submit"
-          className={styles.primaryButton}
-          disabled={picker.query.trim().length === 0}
-          aria-busy={searching}
-          aria-label={searching ? 'Searching' : 'Search'}
-          data-testid="playlist-pick-submit"
-        >
-          <Search size={16} aria-hidden="true" />
-        </button>
-      </form>
-      {picker.phase.kind === 'results' ? (
-        <ul className={styles.list}>
-          {picker.results.map((result) => (
-            <li key={result.id}>
-              <button
-                type="button"
-                className={styles.pickResult}
-                onClick={() => void presenter.pick(result)}
-                data-testid={`playlist-pick-result-${result.id}`}
-              >
-                <ResultSummary result={result} />
-              </button>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <div
-          className={classNames(styles.placeholder, picker.phase.kind === 'error' && styles.statusFailed)}
-          data-testid="playlist-pick-placeholder"
-        >
-          {pickPlaceholder(picker.phase)}
-        </div>
-      )}
+      <SearchForm
+        query={picker.query}
+        searching={picker.phase.kind === 'searching'}
+        autoFocus
+        onQueryChange={(query) => presenter.setPickQuery(query)}
+        onSubmit={() => void presenter.searchPick()}
+      />
+      <SearchResults
+        phase={picker.phase}
+        results={picker.results}
+        disabled={picker.saving}
+        onPick={(result) => void presenter.pick(result)}
+      />
     </div>
   );
 });
-
-function pickPlaceholder(phase: SongPicker['phase']): React.ReactNode {
-  switch (phase.kind) {
-    case 'searching':
-      return <ScoreSpinner label="Searching" />;
-    case 'no-results':
-      return 'No tracks found.';
-    case 'error':
-      return `Search failed: ${phase.message}`;
-    default:
-      return 'Search across your configured services.';
-  }
-}
 
 const MenuLabel = ({ icon, text }: { icon: React.ReactNode; text: string }): React.ReactElement => (
   <span className={styles.menuLabel}>

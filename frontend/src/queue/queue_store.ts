@@ -58,7 +58,6 @@ export class QueueStore {
     });
   }
 
-  /** The upcoming songs being downloaded and prepared; failed ones don't take a place. */
   get workingItems(): QueueItem[] {
     return this.items.filter((i) => i.status.kind !== 'failed').slice(0, this.settings.downloadAhead);
   }

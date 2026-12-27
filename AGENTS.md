@@ -43,10 +43,13 @@ under `cache_pcm_cap_bytes`.
 `aligner/app/music/playlists.py`). Spotify playlists (read from the public embed page,
 so only the first 100 tracks) and YouTube ones (ytmusicapi) are imported as editable
 copies; Sync drops songs gone from the source, adds new ones, and keeps local edits,
-including songs removed here. A song whose service has no account here is matched to a
+including songs removed here. When only part of the source could be read, songs past
+where the read stopped are kept, as they may still be there. A song whose service has no account here is matched to a
 search result in the background and can be re-picked by hand. Remotes edit and queue
 them through the host, with the same panel (`frontend/src/playlists/`) over a relay-backed
-`PlaylistsApi`; a song a remote adds must come from the host's own search.
+`PlaylistsApi`; a song a remote adds or swaps in must come from the host's own search.
+Each playlist's `revision` goes up with every change, and an answer older than what's
+showing is ignored.
 
 **One HTTP API on every platform.** The frontend talks to the backend
 (`aligner/app/main.py`) only over HTTP, through `backendFetch`; nothing branches
@@ -70,10 +73,11 @@ gateway) is `#[cfg(desktop)]`-gated.
 
 The website's `/` offers Create a session or Join one as a remote. `/session/<ID>`
 is the playback host (the full player); `/session/<ID>/remote` is a phone
-remote (queue, search, history, transport, and an Audio tab: master + per-track levels and mutes, speed, vocal effects). The desktop and Android apps skip
+remote (queue, search, playlists, history, transport, and an Audio tab: master + per-track levels and mutes, speed, vocal effects). The desktop and Android apps skip
 the landing page and host their own session at launch. The host owns the queue
-and playback and does all backend work (search included; remotes may only add
-tracks the host's own search returned or it already played); the session server
+and playback and does all backend work (search included; remotes may only queue
+tracks the host's own search returned, it already played, or its playlists hold);
+the session server
 (`aligner/app/sessions.py`, in-memory, 1h idle expiry) is a dumb relay
 between host and remotes. Creating a session returns a host token, kept in
 localStorage, that a host socket must present; a host whose session the relay

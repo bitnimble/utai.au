@@ -18,10 +18,12 @@ _WORD = re.compile(r"[^\W_]+")
 _OFFICIAL_MUSIC_VIDEO = "MUSIC_VIDEO_TYPE_OMV"
 _SONG_VIDEO_TYPE = "MUSIC_VIDEO_TYPE_ATV"
 _MUSIC_VIDEO_WORDS = {"video", "mv", "pv"}
-_OTHER_VERSION_WORDS = {
-    "live", "cover", "remix", "karaoke", "instrumental", "acoustic", "reaction",
-    "lyric", "lyrics", "audio", "visualizer", "visualiser", "teaser", "trailer", "dance",
+OTHER_RECORDING_WORDS = {
+    "live", "cover", "remix", "karaoke", "instrumental", "acoustic", "reaction", "teaser", "trailer",
     "slowed", "sped", "reverb", "nightcore", "performance", "concert", "tutorial",
+}
+_OTHER_VERSION_WORDS = OTHER_RECORDING_WORDS | {
+    "lyric", "lyrics", "audio", "visualizer", "visualiser", "dance",
 }
 
 
@@ -102,13 +104,16 @@ class YtMusicSearch:
         videos = self._yt.search(query, filter="videos")[:_RESULTS_PER_KIND]
         return normalize_results(music_videos_first(songs, videos))
 
-    async def playlist(self, playlist_id: str) -> tuple[str, list[TrackResult]]:
-        """A public playlist's title and tracks."""
+    async def playlist(self, playlist_id: str) -> tuple[str, list[TrackResult], bool]:
+        """A public playlist's title, tracks, and whether the tracks stop short of its end."""
         return await asyncio.to_thread(self._playlist, playlist_id)
 
-    def _playlist(self, playlist_id: str) -> tuple[str, list[TrackResult]]:
+    def _playlist(self, playlist_id: str) -> tuple[str, list[TrackResult], bool]:
         playlist = self._yt.get_playlist(playlist_id, limit=None)
-        return str(playlist.get("title") or "YouTube playlist"), normalize_results(playlist.get("tracks") or [])
+        rows = playlist["tracks"]
+        # ytmusicapi stops at a page that fails to load, without an error.
+        truncated = len(rows) < (playlist.get("trackCount") or 0)
+        return str(playlist.get("title") or "YouTube playlist"), normalize_results(rows), truncated
 
 
 def normalize_results(rows: list[dict[str, Any]]) -> list[TrackResult]:

@@ -165,8 +165,3 @@
     margin-top: 16px;
     color: var(--color-text);
 }
-
-.countField {
-    composes: field from '../ui/form/form.module.css';
-    width: 64px;
-}
