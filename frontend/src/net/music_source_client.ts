@@ -71,14 +71,32 @@ export type DownloadTrackOptions = {
   onProgress?: (progress: DownloadProgress) => void;
 };
 
+/** The song's service is refusing downloads for now; the same download is worth starting again at `retryAtMs`. */
+export class DownloadPausedError extends Error {
+  constructor(
+    message: string,
+    readonly retryAtMs: number,
+  ) {
+    super(message);
+    this.name = 'DownloadPausedError';
+  }
+}
+
 export type TrackDownload = {
-  /** Rejects with the backend's message on failure, or an `AbortError` when the signal fires. */
+  /** Rejects with the backend's message on failure (a {@link DownloadPausedError} if it's
+   *  worth trying again), or an `AbortError` when the signal fires. */
   audio: Promise<JobAudio>;
   /** Settles once the video is on disk or failed to get there. Never rejects: the song plays without it. */
   video: Promise<void>;
 };
 
-type FetchJobStatus = { frac: number; audio: unknown; error: string | null; videoDone: boolean };
+type FetchJobStatus = {
+  frac: number;
+  audio: unknown;
+  error: string | null;
+  retryInSec?: number | null;
+  videoDone: boolean;
+};
 
 const FETCH_POLL_INTERVAL_MS = 500;
 
@@ -214,7 +232,11 @@ async function followFetchJob(
   let audioDone = false;
   for (;;) {
     const status = (await okJson(await backendFetch(fetchJobUrl(jobId), { signal }), 'music/fetch')) as FetchJobStatus;
-    if (status.error != null) throw new Error(status.error);
+    if (status.error != null) {
+      throw status.retryInSec == null
+        ? new Error(status.error)
+        : new DownloadPausedError(status.error, Date.now() + status.retryInSec * 1000);
+    }
     if (!audioDone) onProgress?.({ frac: status.frac });
     if (status.audio != null && !audioDone) {
       audioDone = true;

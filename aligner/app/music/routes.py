@@ -187,12 +187,18 @@ async def fetch(req: FetchRequest) -> dict[str, str]:
 @router.get("/fetch/{job_id}")
 async def fetch_status(job_id: str) -> dict[str, Any]:
     """`frac` is the audio's 0..1 progress; `audio` its ref once downloaded, `error`
-    why it failed. `videoDone` means the video is on disk, or failed, which doesn't
-    fail the song."""
+    why it failed, with `retryInSec` if it's worth starting again then. `videoDone`
+    means the video is on disk, or failed, which doesn't fail the song."""
     job = fetch_jobs.status(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="No such download.")
-    return {"frac": job.frac, "audio": job.audio, "error": job.error, "videoDone": job.video_done}
+    return {
+        "frac": job.frac,
+        "audio": job.audio,
+        "error": job.error,
+        "retryInSec": job.retry_in_sec,
+        "videoDone": job.video_done,
+    }
 
 
 @router.delete("/fetch/{job_id}")

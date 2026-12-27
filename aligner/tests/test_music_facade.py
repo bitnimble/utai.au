@@ -34,6 +34,8 @@ class FakeClient:
     def __init__(self) -> None:
         self.active_index: int | None = None
         self.search_by_index: dict[int, list[dict[str, Any]]] = {}
+        self.queue_before: dict[str, dict[str, Any]] = {}
+        # What the queue holds on each read once a URL is enqueued.
         self.queue_sequence: list[dict[str, dict[str, Any]]] = []
         self.parsed_urls: list[str] = []
         self.added: list[dict[str, Any]] = []
@@ -66,6 +68,8 @@ class FakeClient:
         self.parsed_urls.append(url)
 
     async def download_queue(self) -> dict[str, dict[str, Any]]:
+        if not self.parsed_urls:
+            return self.queue_before
         if not self.queue_sequence:
             return {}
         i = min(self._queue_i, len(self.queue_sequence) - 1)
@@ -602,10 +606,37 @@ def test_fetch_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "music_poll_interval_sec", 0.0)
     url = "https://svc/x"
     client = FakeClient()
-    client.queue_sequence = [{"1": {"item_url": url, "item_status": "Failed", "progress": 0}}]
+    error = "ERROR: [youtube] abc: Video unavailable"
+    client.queue_sequence = [{"1": {"item_url": url, "item_status": "Failed", "error": error}}]
     facade = _facade(tmp_path, client, FakePool())
     events = _collect(facade.fetch(url, None))
-    assert events[-1]["type"] == "error"
+    assert events[-1] == {"type": "error", "message": "Video unavailable"}
+
+
+def test_fetching_again_is_not_answered_by_an_earlier_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "music_poll_interval_sec", 0.0)
+    url = "https://svc/x"
+    client = FakeClient()
+    client.queue_before = {"x-0": {"item_url": url, "item_status": "Failed"}}
+    client.queue_sequence = [
+        client.queue_before,
+        {**client.queue_before, "x-1": {"item_url": url, "item_status": "Downloaded"}},
+    ]
+    events = _collect(_facade(tmp_path, client, FakePool()).fetch(url, None))
+    assert events[-1]["type"] == "result"
+
+
+def test_a_failure_from_before_onthespot_restarted_does_not_hide_the_new_download(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "music_poll_interval_sec", 0.0)
+    url = "https://svc/x"
+    client = FakeClient()
+    client.queue_before = {"x-0": {"item_url": url, "item_status": "Failed"}}
+    client.queue_sequence = [
+        {"x-0": {"item_url": url, "item_status": "Waiting"}},
+        {"x-0": {"item_url": url, "item_status": "Failed"}},
+    ]
+    events = _collect(_facade(tmp_path, client, FakePool()).fetch(url, None))
+    assert events[-1] == {"type": "error", "message": "Download failed."}
 
 
 def test_fetch_timeout(tmp_path, monkeypatch):

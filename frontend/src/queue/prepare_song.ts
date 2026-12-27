@@ -88,7 +88,6 @@ async function prepareFile(file: File, opts: PrepareOptions): Promise<PreparedSo
 
 /** The lyrics search starts once the song is identified, without waiting for the download. */
 async function prepareStreaming(track: TrackResult, opts: PrepareOptions): Promise<PreparedSong> {
-  opts.onStage({ kind: 'downloading', frac: 0 });
   const audio =
     opts.audio ??
     downloadTrack(track, {

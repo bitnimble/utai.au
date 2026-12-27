@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import subprocess
 import tempfile
 import threading
@@ -72,6 +73,8 @@ DONE_STATUSES = frozenset({"Downloaded", "Already Exists"})
 FAIL_STATUSES = frozenset({"Failed", "Cancelled", "Unavailable"})
 
 _UPLOADER_TITLED_SERVICES = frozenset({"soundcloud", YOUTUBE_MUSIC})
+
+_YTDLP_ERROR_PREFIX = re.compile(r"^ERROR: (?:\[\S+\] \S+: )?")
 
 _MAX_HELD_NAME_BYTES = 150
 _LOSSLESS_SUFFIXES = frozenset({".flac", ".wav", ".aif", ".aiff"})
@@ -301,6 +304,12 @@ class MusicFacade:
                 # Keep each service's original stream: OnTheSpot otherwise
                 # re-encodes everything to its default mp3, lossy-on-lossy.
                 await self._client.update_settings({"raw_media_download": True})
+                # OnTheSpot keeps failed entries; an earlier try's isn't this one's answer.
+                already_failed = {
+                    local_id
+                    for local_id, item in (await self._client.download_queue()).items()
+                    if item.get("item_status") in FAIL_STATUSES
+                }
                 await self._client.parse_url(source_url)
         except Exception as exc:  # noqa: BLE001
             yield _error(f"Could not start the download: {exc}")
@@ -315,6 +324,9 @@ class MusicFacade:
             except Exception as exc:  # noqa: BLE001
                 yield _error(f"Lost contact with OnTheSpot: {exc}")
                 return
+            # A restart of OnTheSpot numbers its entries afresh, so an id counts only while it's still failed.
+            already_failed = {k for k in already_failed if queue.get(k, {}).get("item_status") in FAIL_STATUSES}
+            queue = {k: v for k, v in queue.items() if k not in already_failed}
             local_id, item = _find_queue_item(queue, source_url, item_id)
             if item is None:
                 # A concurrent fetch of this track may have adopted its file already.
@@ -328,7 +340,8 @@ class MusicFacade:
                     yield await self._finished_download(song_id, local_id, item)
                     return
                 if status in FAIL_STATUSES:
-                    yield _error(f"Download {status.lower()}.")
+                    reason = _YTDLP_ERROR_PREFIX.sub("", str(item.get("error") or ""))
+                    yield _error(reason or f"Download {status.lower()}.")
                     return
                 frac = _clamp_frac((item.get("progress") or 0) / 100.0)
                 yield {"type": "running", "stage": status or "downloading", "frac": frac}

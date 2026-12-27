@@ -4,14 +4,22 @@ import type { PreparedSong } from 'src/karaoke/song_bundle';
 import type { SongIoPresenter } from 'src/karaoke/song_io_presenter';
 import { cleanStreamingTitle, parseSongFilename } from 'src/lyrics/auto_lyrics';
 import { isBackendUnreachable } from 'src/net/backend_fetch';
-import type { DownloadTrackOptions, TrackDownload, TrackResult } from 'src/net/music_source_client';
+import {
+  DownloadPausedError,
+  type DownloadTrackOptions,
+  type TrackDownload,
+  type TrackResult,
+} from 'src/net/music_source_client';
 import type { SongIdentity } from 'src/song_identity/identify_song';
 import type { IdentifyTrack } from 'src/song_identity/identify_track';
 import { toastStore } from 'src/ui/toasts/toasts';
 import type { PrepareSong, PrepareStage, QueueSource } from './prepare_song';
+import { pausedLabel } from './paused_label';
 import { PlayedSong, QueueItem, QueueItemId, QueueSidebarTab, QueueStore } from './queue_store';
 
 const MAX_HISTORY_LENGTH = 100;
+const MIN_RESUME_DELAY_MS = 1000;
+const RESUME_CHECK_MS = 60_000;
 
 type SongLoader = Pick<SongIoPresenter, 'preload' | 'loadPreparedSong' | 'clearSong'>;
 type Transport = Pick<PlaybackEngine, 'state' | 'play' | 'stop' | 'onEnded'>;
@@ -23,6 +31,8 @@ export class QueuePresenter {
   private preparing: { id: QueueItemId; controller: AbortController } | undefined;
   private readonly identities = new Map<QueueItemId, Promise<SongIdentity>>();
   private readonly downloads = new Map<QueueItemId, { download: TrackDownload; controller: AbortController }>();
+  private resumeTimer: ReturnType<typeof setTimeout> | undefined;
+  private pausedToastId: string | undefined;
   private disposers: Array<() => void> = [];
   private disposed = false;
 
@@ -46,8 +56,11 @@ export class QueuePresenter {
       | 'preparing'
       | 'identities'
       | 'downloads'
+      | 'resumeTimer'
+      | 'pausedToastId'
       | 'disposers'
       | 'disposed'
+      | 'find'
     >(this, {
       store: false,
       songIo: false,
@@ -59,6 +72,9 @@ export class QueuePresenter {
       preparing: false,
       identities: false,
       downloads: false,
+      resumeTimer: false,
+      pausedToastId: false,
+      find: false,
       disposers: false,
       disposed: false,
     });
@@ -75,6 +91,12 @@ export class QueuePresenter {
         },
         { fireImmediately: true, equals: comparer.shallow },
       ),
+      reaction(
+        () => this.store.resumeAtMs,
+        (atMs) => this.scheduleResume(atMs),
+        { fireImmediately: true },
+      ),
+      () => this.scheduleResume(undefined),
       this.transport.onEnded(() => this.setAwaitingNext()),
       // A manual replay of the current song means it's no longer finished.
       reaction(
@@ -178,12 +200,42 @@ export class QueuePresenter {
     return label;
   }
 
-  private startWorkingItems(): void {
+  private startWorkingItems(retryPaused = false): void {
     for (const { id, source, status } of this.store.workingItems) {
-      if (source.kind !== 'streaming' || status.kind === 'ready') continue;
+      if (source.kind !== 'streaming' || status.kind === 'ready' || this.downloads.has(id)) continue;
+      const paused = status.kind === 'paused';
+      if (paused && !retryPaused && Date.now() < status.retryAtMs) continue;
       if (!this.identities.has(id)) this.identifyItem(id, source.track);
-      if (!this.downloads.has(id)) this.downloadItem(id, source.track);
+      if (!paused) this.update(id, { status: { kind: 'downloading', frac: 0 } });
+      this.downloadItem(id, source.track);
     }
+  }
+
+  private scheduleResume(atMs: number | undefined): void {
+    clearTimeout(this.resumeTimer);
+    if (atMs == null) return this.dismissPausedToast();
+    const remainingMs = Math.max(MIN_RESUME_DELAY_MS, atMs - Date.now());
+    // In steps, as a timer can stand still while the computer sleeps.
+    this.resumeTimer = setTimeout(
+      () => (remainingMs <= RESUME_CHECK_MS ? this.resumePaused() : this.scheduleResume(atMs)),
+      Math.min(remainingMs, RESUME_CHECK_MS),
+    );
+  }
+
+  private resumePaused(): void {
+    this.dismissPausedToast();
+    this.startWorkingItems(true);
+  }
+
+  private dismissPausedToast(): void {
+    if (this.pausedToastId != null) toastStore.dismiss(this.pausedToastId);
+    this.pausedToastId = undefined;
+  }
+
+  private pause(id: QueueItemId, paused: DownloadPausedError): void {
+    const { message, retryAtMs } = paused;
+    this.update(id, { status: { kind: 'paused', message, retryAtMs } });
+    this.pausedToastId ??= toastStore.showWarning(pausedLabel(paused), { testId: 'downloads-paused' });
   }
 
   /** Relabels the item as soon as its song is known; its prepare reuses the same lookup. */
@@ -198,12 +250,36 @@ export class QueuePresenter {
     const download = this.download(track, {
       signal: controller.signal,
       onProgress: ({ frac }) => {
-        if (this.preparing?.id === id) this.setStage(id, { kind: 'downloading', frac });
+        if (this.find(id)?.status.kind === 'downloading') this.setStage(id, { kind: 'downloading', frac });
       },
     });
-    // Nothing awaits this until the song's turn to prepare, which reports a failure.
-    download.audio.catch(() => undefined);
     this.downloads.set(id, { download, controller });
+    download.audio.then(
+      () => {
+        if (!controller.signal.aborted) this.audioArrived(id);
+      },
+      (err: unknown) => {
+        if (!controller.signal.aborted) this.downloadFailed(id, err);
+      },
+    );
+  }
+
+  /** Only now can the song prepare: doing so any sooner would hold up others that have theirs. */
+  private audioArrived(id: QueueItemId): void {
+    this.update(id, { status: { kind: 'waiting' } });
+    this.prepareNext();
+  }
+
+  private downloadFailed(id: QueueItemId, err: unknown): void {
+    this.downloads.delete(id);
+    if (err instanceof DownloadPausedError) this.pause(id, err);
+    else this.fail(id, err);
+  }
+
+  private fail(id: QueueItemId, err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    this.update(id, { status: { kind: 'failed', message } });
+    if (!isBackendUnreachable(err)) toastStore.showError(`Could not prepare ${this.find(id)?.title}: ${message}`);
   }
 
   private relabel(id: QueueItemId, song: SongIdentity): void {
@@ -266,15 +342,11 @@ export class QueuePresenter {
       void this.markReadyOnceVideoIsDone(item, song);
     } catch (err) {
       if (controller.signal.aborted) {
-        // Removed items are already gone; a dispose-aborted one is redone on init.
-        this.update(item.id, { status: { kind: 'waiting' } });
+        this.redo(item.id);
       } else {
-        const message = err instanceof Error ? err.message : String(err);
         this.downloads.get(item.id)?.controller.abort();
         this.downloads.delete(item.id);
-        this.update(item.id, { status: { kind: 'failed', message } });
-        const title = this.store.items.find((i) => i.id === item.id)?.title ?? item.title;
-        if (!isBackendUnreachable(err)) toastStore.showError(`Could not prepare ${title}: ${message}`);
+        this.fail(item.id, err);
       }
     } finally {
       this.preparing = undefined;
@@ -288,9 +360,7 @@ export class QueuePresenter {
       this.update(item.id, { status: { kind: 'downloadingVideo' } });
       await entry.download.video;
       if (entry.controller.signal.aborted) {
-        // Removed items are already gone; a dispose-aborted one is redone on init.
-        this.update(item.id, { status: { kind: 'waiting' } });
-        this.prepareNext();
+        this.redo(item.id);
         return;
       }
       // Its stems are all the song needs now; this holds the rest of the download.
@@ -303,8 +373,14 @@ export class QueuePresenter {
     });
   }
 
+  /** For a song aborted by a dispose; a removed one is already gone. */
+  private redo(id: QueueItemId): void {
+    // Init has already started its download again, which prepares it when it's in.
+    if (!this.downloads.has(id)) this.update(id, { status: { kind: 'waiting' } });
+  }
+
   private setStage(id: QueueItemId, stage: PrepareStage): void {
-    const current = this.store.items.find((i) => i.id === id)?.status;
+    const current = this.find(id)?.status;
     // Reported per download chunk / job event; only re-render on a visible change.
     if (current?.kind === 'downloading' && stage.kind === 'downloading') {
       if (Math.round(current.frac * 100) === Math.round(stage.frac * 100)) return;
@@ -312,6 +388,10 @@ export class QueuePresenter {
       return;
     }
     this.update(id, { status: stage });
+  }
+
+  private find(id: QueueItemId): QueueItem | undefined {
+    return this.store.items.find((i) => i.id === id);
   }
 
   private update(id: QueueItemId, patch: Partial<Pick<QueueItem, 'title' | 'artist' | 'status'>>): void {

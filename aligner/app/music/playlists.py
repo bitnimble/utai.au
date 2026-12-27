@@ -199,12 +199,17 @@ class Playlists:
         reader: SourceReader,
         search: Callable[[str], Awaitable[list[TrackResult]]],
         usable_services: Callable[[], set[str]],
+        match_interval_sec: float = 3.0,
+        failed_match_retry_sec: float = 60.0,
     ) -> None:
         self._path = path
         self._reader = reader
         self._search = search
         self._usable_services = usable_services
+        self._match_interval_sec = match_interval_sec
+        self._failed_match_retry_sec = failed_match_retry_sec
         self._lock = asyncio.Lock()
+        self._matching = asyncio.Lock()
         self._playlists = self._load()
         self._matchers: dict[str, asyncio.Task[None]] = {}
 
@@ -329,27 +334,34 @@ class Playlists:
         task.add_done_callback(forget)
 
     async def _match_all(self, playlist_id: str) -> None:
-        while True:
-            try:
-                playlist = self._find(playlist_id)
-            except PlaylistNotFound:
-                return
-            pending = next((e for e in playlist.entries if e.status == "matching" and e.origin is not None), None)
-            if pending is None or pending.origin is None:
-                return
-            entry_id, wanted = pending.id, pending.origin
-            try:
-                match = best_match(await self._search(match_query(wanted)), wanted)
-            except Exception as exc:  # noqa: BLE001 - the next read of this playlist retries it
-                log.warning("matching %r failed: %s", wanted.title, exc)
-                return
-            try:
-                await self._edit(playlist_id, partial(_settle_match, entry_id=entry_id, match=match))
-            except PlaylistNotFound:
-                return
-            except OSError:
-                log.warning("could not save playlist %s", playlist_id, exc_info=True)
-                return
+        try:
+            while True:
+                # One search at a time over all playlists, so that importing several doesn't multiply the rate.
+                async with self._matching:
+                    if not await self._match_next(playlist_id):
+                        return
+                    await asyncio.sleep(self._match_interval_sec)
+        except Exception as exc:  # noqa: BLE001 - the next read of this playlist retries it
+            log.warning("matching playlist %s failed: %s", playlist_id, exc)
+            # Every read, and an open playlist is polled, would otherwise search again at once.
+            await asyncio.sleep(self._failed_match_retry_sec)
+
+    async def _match_next(self, playlist_id: str) -> bool:
+        """Match one song; False once there are none left. Raises if the search or the save fails."""
+        try:
+            playlist = self._find(playlist_id)
+        except PlaylistNotFound:
+            return False
+        pending = next((e for e in playlist.entries if e.status == "matching" and e.origin is not None), None)
+        if pending is None or pending.origin is None:
+            return False
+        entry_id, wanted = pending.id, pending.origin
+        match = best_match(await self._search(match_query(wanted)), wanted)
+        try:
+            await self._edit(playlist_id, partial(_settle_match, entry_id=entry_id, match=match))
+        except PlaylistNotFound:
+            return False
+        return True
 
     async def _add(self, playlist: Playlist) -> None:
         async with self._lock:

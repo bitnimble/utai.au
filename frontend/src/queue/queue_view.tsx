@@ -10,6 +10,7 @@ import { ScoreSpinner } from 'src/ui/score_spinner/score_spinner';
 import { Spinner } from 'src/ui/spinner/spinner';
 import { Tabs, type TabOption } from 'src/ui/tabs/tabs';
 import { QueuePresenterContext, QueueStoreContext } from './queue_contexts';
+import { pausedLabel } from './paused_label';
 import type { QueueItem, QueueItemId, QueueItemStatus, QueueSidebarTab } from './queue_store';
 import styles from './queue_view.module.css';
 
@@ -254,11 +255,12 @@ const ItemMenu = ({ item }: { item: QueueItem }): React.ReactElement => {
 };
 
 const ItemStatus = ({ status }: { status: QueueItemStatus }): React.ReactElement => {
-  const busy = status.kind !== 'waiting' && status.kind !== 'ready' && status.kind !== 'failed';
+  const stuck = status.kind === 'failed' || status.kind === 'paused';
+  const busy = status.kind !== 'waiting' && status.kind !== 'ready' && !stuck;
   return (
     <span
       className={classNames(styles.status, status.kind === 'failed' && styles.statusFailed)}
-      title={status.kind === 'failed' ? status.message : undefined}
+      title={stuck ? statusLabel(status) : undefined}
       data-testid="queue-item-status"
     >
       {busy && <Spinner size={10} tone="current" className={styles.statusSpinner} />}
@@ -272,7 +274,7 @@ export function statusLabel(status: QueueItemStatus | RemoteQueueStatus): string
     case 'waiting':
       return 'Waiting';
     case 'downloading':
-      return `Downloading ${Math.round(status.frac * 100)}%`;
+      return status.frac === 0 ? 'Waiting to download…' : `Downloading ${Math.round(status.frac * 100)}%`;
     case 'loadingModels':
       return 'Loading AI models…';
     case 'separating':
@@ -283,6 +285,8 @@ export function statusLabel(status: QueueItemStatus | RemoteQueueStatus): string
       return 'Downloading video…';
     case 'ready':
       return 'Ready';
+    case 'paused':
+      return pausedLabel(status);
     case 'failed':
       return `Failed: ${status.message}`;
   }

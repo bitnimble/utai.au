@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
   addAccount,
+  DownloadPausedError,
   downloadTrack,
   getMusicConfig,
   listServices,
@@ -238,6 +239,16 @@ describe('downloadTrack', () => {
   test('rejects with the message the job failed with', async () => {
     serveJob({ error: 'Download failed.', videoDone: true });
     await expect(downloadTrack(TRACK).audio).rejects.toThrow(/Download failed/);
+  });
+
+  test('a job worth starting again rejects with when to', async () => {
+    serveJob({ error: 'Refused.', retryInSec: 900, videoDone: true });
+    const before = Date.now();
+    const err = await downloadTrack(TRACK).audio.catch((e: unknown) => e);
+    if (!(err instanceof DownloadPausedError)) throw new Error('expected a paused download');
+    expect(err.message).toBe('Refused.');
+    expect(err.retryAtMs - before).toBeGreaterThanOrEqual(900_000);
+    expect(err.retryAtMs - before).toBeLessThan(905_000);
   });
 
   test('rejects when the fetch POST is not OK', async () => {

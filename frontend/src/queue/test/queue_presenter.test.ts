@@ -1,11 +1,17 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 import { makeAutoObservable, observable, runInAction } from 'mobx';
 import type { PlayerState } from 'src/editing/playback/playback_engine';
 import type { PreparedSong } from 'src/karaoke/song_bundle';
 import type { JobAudio } from 'src/net/job_audio';
-import type { DownloadTrackOptions, TrackDownload, TrackResult } from 'src/net/music_source_client';
+import {
+  DownloadPausedError,
+  type DownloadTrackOptions,
+  type TrackDownload,
+  type TrackResult,
+} from 'src/net/music_source_client';
 import type { SongIdentity } from 'src/song_identity/identify_song';
 import type { IdentifyTrack } from 'src/song_identity/identify_track';
+import { toastStore } from 'src/ui/toasts/toasts';
 import type { PrepareOptions, QueueSource } from '../prepare_song';
 import { QueuePresenter } from '../queue_presenter';
 import { QueueStore } from '../queue_store';
@@ -140,6 +146,13 @@ const LADY_UPLOAD: TrackResult = {
 };
 
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+
+const AUDIO: JobAudio = { file: new File([], 'song.webm') };
+
+async function deliver(download: Downloading): Promise<void> {
+  download.resolve(AUDIO);
+  await flush();
+}
 
 /** Add `name` and let it prepare + start playing. */
 async function playFirst(h: Harness, name: string): Promise<void> {
@@ -423,8 +436,9 @@ describe('QueuePresenter', () => {
   });
 
   test('relabels a streaming track as soon as it is identified, while it is still preparing', async () => {
-    const { store, presenter, pending, identifying } = setup();
+    const { store, presenter, pending, identifying, downloading } = setup();
     presenter.add({ kind: 'streaming', track: LADY_UPLOAD });
+    await deliver(downloading[0]);
     expect(identifying.map((i) => i.track)).toEqual([LADY_UPLOAD]);
     identifying[0].resolve({ title: 'LADY', artist: '米津玄師', isCover: false });
     await flush();
@@ -433,8 +447,9 @@ describe('QueuePresenter', () => {
   });
 
   test('its prepare reuses the same identification instead of starting another', async () => {
-    const { presenter, pending, identifying } = setup();
+    const { presenter, pending, identifying, downloading } = setup();
     presenter.add({ kind: 'streaming', track: LADY_UPLOAD });
+    await deliver(downloading[0]);
     const song = { title: 'LADY', artist: '米津玄師', isCover: false };
     identifying[0].resolve(song);
     expect(await pending[0].opts.identity).toEqual(song);
@@ -464,6 +479,8 @@ describe('QueuePresenter', () => {
     presenter.addAll(['a', 'b', 'c', 'd'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
     expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b']);
     expect(identifying.map((i) => i.track.id)).toEqual(['a', 'b']);
+    await deliver(downloading[0]);
+    await deliver(downloading[1]);
     expect(pending.map((p) => p.name)).toEqual(['a']);
 
     presenter.remove(store.items[0].id);
@@ -482,23 +499,128 @@ describe('QueuePresenter', () => {
   test('a song past the download-ahead limit does not prepare while one within it waits on its video', async () => {
     const { presenter, pending, downloading } = setup(observable({ downloadAhead: 1 }));
     presenter.addAll(['a', 'b'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
+    await deliver(downloading[0]);
     pending[0].resolve();
     await flush();
-    expect(pending.map((p) => p.name)).toEqual(['a']);
+    expect(downloading.map((d) => d.track.id)).toEqual(['a']);
 
     downloading[0].finishVideo();
     await flush();
+    await deliver(downloading[1]);
     expect(pending.map((p) => p.name)).toEqual(['a', 'b']);
   });
 
-  test('a failed song gives up its place in the download-ahead limit', async () => {
+  test('a song that fails to prepare gives up its place in the download-ahead limit', async () => {
     const { presenter, store, pending, downloading } = setup(observable({ downloadAhead: 1 }));
     presenter.addAll(['a', 'b'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
     expect(downloading.map((d) => d.track.id)).toEqual(['a']);
+    await deliver(downloading[0]);
     pending[0].reject(new Error('nope'));
     await flush();
     expect(store.items[0].status.kind).toBe('failed');
     expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b']);
+  });
+
+  describe('when YouTube refuses downloads', () => {
+    const PAUSE_MS = 15 * 60_000;
+    const statuses = (store: QueueStore): string[] => store.items.map((i) => i.status.kind);
+    const pausedToasts = (): number => toastStore.toasts.filter((t) => t.testId === 'downloads-paused').length;
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      runInAction(() => {
+        toastStore.toasts = [];
+      });
+    });
+    afterEach(() => jest.useRealTimers());
+
+    /** `flush` for fake timers. */
+    const settle = async (): Promise<void> => {
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    };
+    const refuse = async (download: Downloading): Promise<void> => {
+      download.reject(new DownloadPausedError('Refused.', Date.now() + PAUSE_MS));
+      await settle();
+    };
+
+    test('refused songs hold their place, asking for no further ones, and try again when told to', async () => {
+      const { presenter, store, downloading } = setup(observable({ downloadAhead: 2 }));
+      presenter.addAll(['a', 'b', 'c'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
+      await refuse(downloading[0]);
+      await refuse(downloading[1]);
+      expect(statuses(store)).toEqual(['paused', 'paused', 'waiting']);
+      expect(store.waitingFor?.title).toBe('a');
+      expect(pausedToasts()).toBe(1);
+
+      jest.advanceTimersByTime(PAUSE_MS - 1);
+      expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b']);
+      jest.advanceTimersByTime(1);
+      expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b', 'a', 'b']);
+      expect(pausedToasts()).toBe(0);
+
+      await refuse(downloading[2]);
+      await refuse(downloading[3]);
+      expect(pausedToasts()).toBe(1);
+      jest.advanceTimersByTime(PAUSE_MS);
+      expect(downloading).toHaveLength(6);
+
+      await refuse(downloading[4]);
+      for (const { id } of store.items) presenter.remove(id);
+      expect(pausedToasts()).toBe(0);
+      presenter.dispose();
+    });
+
+    test('removing a paused song, or remounting, keeps the others trying again', async () => {
+      const { presenter, store, downloading } = setup();
+      presenter.addAll(['a', 'b'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
+      await refuse(downloading[0]);
+      jest.advanceTimersByTime(60_000);
+      await refuse(downloading[1]);
+      presenter.remove(store.items[0].id);
+      presenter.dispose();
+      jest.advanceTimersByTime(PAUSE_MS);
+      expect(downloading).toHaveLength(2);
+      presenter.init();
+      expect(downloading.map((d) => d.track.id)).toEqual(['a', 'b', 'b']);
+      presenter.dispose();
+    });
+
+    test('songs that need no download play however many are paused ahead of them', async () => {
+      const { presenter, store, pending, downloading, loaded, add } = setup(observable({ downloadAhead: 1 }));
+      presenter.addAll(['a', 'b'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
+      await refuse(downloading[0]);
+      add('local');
+      pending[0].resolve();
+      await settle();
+      expect(loaded).toEqual(['local']);
+      expect(statuses(store)).toEqual(['paused', 'waiting']);
+      expect(store.canSkip).toBe(false);
+      presenter.dispose();
+    });
+
+    test('a retry leaves the song that is ready next in line until it delivers', async () => {
+      const { presenter, store, pending, downloading, preloaded, add } = setup();
+      add('playing');
+      pending[0].resolve();
+      await settle();
+      presenter.add({ kind: 'streaming', track: track('a') });
+      await refuse(downloading[0]);
+      add('ready');
+      pending[1].resolve();
+      await settle();
+      expect(preloaded.at(-1)).toBe('ready');
+      const preloads = preloaded.length;
+
+      jest.advanceTimersByTime(PAUSE_MS);
+      expect(downloading).toHaveLength(2);
+      await settle();
+      expect(preloaded).toHaveLength(preloads);
+
+      downloading[1].resolve(AUDIO);
+      await settle();
+      expect(store.nextPlayable?.title).toBe('a');
+      presenter.dispose();
+    });
   });
 
   test('adding several songs queues each in order and starts each download', () => {
@@ -508,41 +630,45 @@ describe('QueuePresenter', () => {
     expect(downloading.map((d) => d.track.id)).toEqual(['b', 'c']);
   });
 
-  test('a download that fails before its song is preparing surfaces once it is', async () => {
-    const { presenter, pending, downloading, add } = setup();
-    add('preparing');
-    presenter.add({ kind: 'streaming', track: track('b') });
+  test('a failed download fails its song without preparing it', async () => {
+    const { presenter, store, pending, downloading } = setup();
+    presenter.add({ kind: 'streaming', track: track('a') });
     downloading[0].reject(new Error('no audio'));
     await flush();
-    pending[0].resolve();
-    await flush();
-    await expect(pending[1].opts.audio).rejects.toThrow('no audio');
+    expect(store.items[0].status).toEqual({ kind: 'failed', message: 'no audio' });
+    expect(pending).toHaveLength(0);
   });
 
-  test('its prepare gets the audio already downloading', () => {
+  test('a song prepares with the audio downloaded for it, and not before that is in', async () => {
     const { presenter, pending, downloading } = setup();
     presenter.add({ kind: 'streaming', track: track('a') });
+    expect(pending).toHaveLength(0);
+    await deliver(downloading[0]);
     expect(pending[0].opts.audio).toBe(downloading[0].download.audio);
     expect(downloading).toHaveLength(1);
   });
 
-  test('download progress shows only once the song is preparing', async () => {
-    const { presenter, store, pending, downloading, add } = setup();
+  test('a song whose audio is in prepares while one ahead of it still downloads', async () => {
+    const { presenter, pending, downloading } = setup();
+    presenter.addAll(['a', 'b'].map((id): QueueSource => ({ kind: 'streaming', track: track(id) })));
+    await deliver(downloading[1]);
+    expect(pending.map((p) => p.name)).toEqual(['b']);
+  });
+
+  test('each song shows its own download progress', () => {
+    const { presenter, store, downloading, add } = setup();
     add('preparing');
     presenter.add({ kind: 'streaming', track: track('b') });
     downloading[0].opts.onProgress?.({ frac: 0.5 });
-    expect(store.items[1].status).toEqual({ kind: 'waiting' });
-
-    pending[0].resolve();
-    await flush();
-    downloading[0].opts.onProgress?.({ frac: 0.5 });
-    expect(store.items[0].status).toEqual({ kind: 'downloading', frac: 0.5 });
+    expect(store.items[1].status).toEqual({ kind: 'downloading', frac: 0.5 });
   });
 
   test('a song is ready only once its video is done, but the next song prepares meanwhile', async () => {
     const { presenter, store, pending, downloading, loaded } = setup();
     presenter.add({ kind: 'streaming', track: track('a') });
     presenter.add({ kind: 'streaming', track: track('b') });
+    await deliver(downloading[0]);
+    await deliver(downloading[1]);
     pending[0].resolve();
     await flush();
     expect(store.items[0].status).toEqual({ kind: 'downloadingVideo' });
@@ -566,11 +692,14 @@ describe('QueuePresenter', () => {
   test('dispose while waiting on the video re-prepares against the restarted download', async () => {
     const { presenter, pending, downloading } = setup();
     presenter.add({ kind: 'streaming', track: track('a') });
+    await deliver(downloading[0]);
     pending[0].resolve();
     await flush();
     presenter.dispose();
     presenter.init();
     await flush();
+    expect(pending).toHaveLength(1);
+    await deliver(downloading[1]);
     expect(downloading).toHaveLength(2);
     expect(pending).toHaveLength(2);
     expect(pending[1].opts.audio).toBe(downloading[1].download.audio);

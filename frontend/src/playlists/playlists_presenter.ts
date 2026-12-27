@@ -37,6 +37,7 @@ export class PlaylistsPresenter {
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private refreshing = false;
   private latestLoad = 0;
+  private unmatchedToastId: string | undefined;
   private disposers: Array<() => void> = [];
 
   /** `changedElsewhere` is observed: once loaded from, a new value reloads the playlists, undefined doesn't. */
@@ -56,6 +57,7 @@ export class PlaylistsPresenter {
       | 'pollTimer'
       | 'refreshing'
       | 'latestLoad'
+      | 'unmatchedToastId'
       | 'disposers'
     >(this, {
       store: false,
@@ -66,6 +68,7 @@ export class PlaylistsPresenter {
       pollTimer: false,
       refreshing: false,
       latestLoad: false,
+      unmatchedToastId: false,
       disposers: false,
     });
   }
@@ -213,7 +216,14 @@ export class PlaylistsPresenter {
 
   queueAll(): void {
     const playlist = this.store.openPlaylist;
-    if (playlist != null) this.onQueue(playlist, readyEntries(playlist));
+    if (playlist == null) return;
+    this.onQueue(playlist, readyEntries(playlist));
+    const matching = playlist.entries.filter((e) => e.status === 'matching').length;
+    if (matching === 0) return;
+    if (this.unmatchedToastId != null) toastStore.dismiss(this.unmatchedToastId);
+    this.unmatchedToastId = toastStore.showWarning(
+      `Left out ${matching} ${matching === 1 ? 'song' : 'songs'} still being matched.`,
+    );
   }
 
   startPick(target: PickTarget): void {

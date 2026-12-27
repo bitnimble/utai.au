@@ -64,6 +64,7 @@ const remoteQueueStatusSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('aligning') }),
   z.object({ kind: z.literal('downloadingVideo') }),
   z.object({ kind: z.literal('ready') }),
+  z.object({ kind: z.literal('paused'), message: z.string(), retryAtMs: z.number() }),
   z.object({ kind: z.literal('failed'), message: z.string() }),
 ]);
 export type RemoteQueueStatus = z.infer<typeof remoteQueueStatusSchema>;

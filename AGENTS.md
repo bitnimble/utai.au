@@ -51,6 +51,17 @@ them through the host, with the same panel (`frontend/src/playlists/`) over a re
 Each playlist's `revision` goes up with every change, and an answer older than what's
 showing is ignored.
 
+**Asking YouTube.** Its download limits are per IP. `YoutubeGate`
+(`aligner/app/music/youtube_gate.py`) starts one song's downloads at a time, at most one
+per 20 s, and once YouTube refuses one (its "not a bot" check, a rate limit) starts none
+for 15 min, then 30, then 60 while it keeps refusing (kept in memory: a backend restart
+asks again). A song turned away shows as paused in the queue, keeping its place in the
+download-ahead window so the queue doesn't work through the rest, and tries again when
+the pause ends; a song that can play goes ahead of it. Searches and playlist imports
+aren't held up by a pause, as YouTube answers them regardless, but playlist matching
+searches for only one song per 3 s. `onthespot_server.py` patches OnTheSpot to report a
+failed lookup, which it would otherwise retry forever without a pause.
+
 **One HTTP API on every platform.** The frontend talks to the backend
 (`aligner/app/main.py`) only over HTTP, through `backendFetch`; nothing branches
 on web vs desktop. The desktop app is standalone: `src-tauri/src/local_backend.rs`

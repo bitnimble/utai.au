@@ -195,7 +195,7 @@ def _playlists(path: Path, reader: FakeReader, usable: set[str]) -> Playlists:
             return []
         return [_track(f"yt-{title}", "youtube_music", title=title)]
 
-    return Playlists(path, reader, search, lambda: usable)
+    return Playlists(path, reader, search, lambda: usable, match_interval_sec=0)
 
 
 def test_import_matches_unusable_songs_and_persists(tmp_path: Path) -> None:
@@ -256,14 +256,82 @@ def test_a_failed_search_leaves_the_song_to_match_on_the_next_read(tmp_path: Pat
         return [_track("yt-a", "youtube_music", title="Song a")]
 
     async def run() -> None:
-        playlists = Playlists(tmp_path / "playlists.json", reader, flaky_search, lambda: set())
+        playlists = Playlists(
+            tmp_path / "playlists.json", reader, flaky_search, lambda: set(), failed_match_retry_sec=0.05
+        )
         imported = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
         for _ in range(5):
             await asyncio.sleep(0)
+            playlists.get(imported.id)
+        assert len(searches) == 1
         assert [e.status for e in playlists.get(imported.id).entries] == ["matching"]
+        await asyncio.sleep(0.1)
         await _matched(playlists, imported.id)
         assert [e.status for e in playlists.get(imported.id).entries] == ["ready"]
         assert len(searches) == 2
+
+    asyncio.run(run())
+
+
+def test_a_match_that_cannot_be_saved_is_not_searched_again_on_every_read(tmp_path: Path, monkeypatch) -> None:
+    reader = FakeReader(SourcePlaylist("Mix", [_track("a")]))
+    searches: list[str] = []
+
+    async def search(query: str) -> list[TrackResult]:
+        searches.append(query)
+        return [_track("yt-a", "youtube_music", title="Song a")]
+
+    def disk_full(_playlists: object) -> None:
+        raise OSError("disk full")
+
+    async def run() -> None:
+        playlists = Playlists(tmp_path / "playlists.json", reader, search, lambda: set(), match_interval_sec=0)
+        imported = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
+        monkeypatch.setattr(playlists, "_commit", disk_full)
+        for _ in range(10):
+            await asyncio.sleep(0)
+            playlists.get(imported.id)
+        assert len(searches) == 1
+
+    asyncio.run(run())
+
+
+def test_importing_several_playlists_still_searches_for_one_song_at_a_time(tmp_path: Path) -> None:
+    reader = FakeReader(SourcePlaylist("Mix", [_track("a")]))
+    searching: list[str] = []
+
+    async def never_answers(query: str) -> list[TrackResult]:
+        searching.append(query)
+        await asyncio.Event().wait()
+        return []
+
+    async def run() -> None:
+        playlists = Playlists(tmp_path / "playlists.json", reader, never_answers, lambda: set(), match_interval_sec=0)
+        for _ in range(3):
+            await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert len(searching) == 1
+
+    asyncio.run(run())
+
+
+def test_a_failed_search_does_not_hold_up_other_playlists(tmp_path: Path) -> None:
+    reader = FakeReader(SourcePlaylist("Mix", [_track("a")]))
+    searches: list[str] = []
+
+    async def failing_once(query: str) -> list[TrackResult]:
+        searches.append(query)
+        if len(searches) == 1:
+            raise ConnectionError("offline")
+        return [_track("yt-a", "youtube_music", title="Song a")]
+
+    async def run() -> None:
+        playlists = Playlists(tmp_path / "playlists.json", reader, failing_once, lambda: set(), match_interval_sec=0)
+        failed = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
+        other = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
+        await _matched(playlists, other.id)
+        assert playlists.get(failed.id).entries[0].status == "matching"
 
     asyncio.run(run())
 
@@ -279,7 +347,7 @@ def test_a_song_picked_or_deleted_while_its_search_runs_is_left_alone(tmp_path: 
             await finish.wait()
             return [_track("late", "youtube_music", title="Song a")]
 
-        playlists = Playlists(tmp_path / "playlists.json", reader, held_search, lambda: set())
+        playlists = Playlists(tmp_path / "playlists.json", reader, held_search, lambda: set(), match_interval_sec=0)
         picked = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
         deleted = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
         await searching.wait()
@@ -303,7 +371,7 @@ def test_sync_retries_unmatched_songs(tmp_path: Path) -> None:
         return found
 
     async def run() -> None:
-        playlists = Playlists(tmp_path / "playlists.json", reader, search, lambda: set())
+        playlists = Playlists(tmp_path / "playlists.json", reader, search, lambda: set(), match_interval_sec=0)
         imported = await playlists.import_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
         await _matched(playlists, imported.id)
         assert playlists.get(imported.id).entries[0].status == "unmatched"

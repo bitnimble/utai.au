@@ -5,7 +5,7 @@
 
 `--download-dir` needs ONTHESPOTDIR set (OnTheSpot's config dir).
 
-Two fixes, applied to OnTheSpot's downloader source in memory as it loads:
+Fixes applied to OnTheSpot's source in memory as it loads:
 
 - YouTube Music downloads take YouTube's best audio (the Opus webm stream)
   instead of the ~128k AAC m4a OnTheSpot hardcodes. The facade enables
@@ -13,6 +13,13 @@ Two fixes, applied to OnTheSpot's downloader source in memory as it loads:
 - The headless download worker reports progress: OnTheSpot only reports it to
   its Qt GUI, so without this the web API's queue items sit at 0 until
   post-processing.
+- A track whose lookup fails is listed as failed. OnTheSpot puts it back to look
+  up again at once, forever, which gets us blocked by a service that's refusing
+  us, and never lists it.
+- A failed item says why, in `error`.
+- A restart only exits, leaving it to whatever runs this (Docker, the desktop
+  shell) to start it again: OnTheSpot starts an unpatched copy of itself, which
+  on desktop would run beside the shell's. Only unfinished items are queued again.
 
 A pattern that stops matching (an upstream change) raises instead of silently
 running unpatched; `--check` applies the patches and exits, for build steps.
@@ -28,6 +35,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -72,11 +80,83 @@ def _headless_ytdlp_progress(item, d):
     total = d.get('total_bytes') or d.get('total_bytes_estimate')
     if d.get('status') == 'downloading' and total:
         item['progress'] = min(98, int(d.get('downloaded_bytes', 0) * 100 / total))
+
+
+def _failure_reason():
+    import sys
+    return str(sys.exc_info()[1] or '')
+'''
+
+_FAILED_RE = re.compile(r"^([ \t]*)item\['item_status'\] = (['\"])Failed\2$", re.M)
+# The reason first: a poll between the two would report the failure without it.
+_FAILED_SUB = r"\1item['error'] = _failure_reason()\n\g<0>"
+
+_DEEZER_REPLACEMENTS = (
+    (
+        'logger.info(f"Deezer download attempts failed: {file.status_code}")',
+        'raise RuntimeError(f"Deezer answered HTTP {file.status_code}")',
+    ),
+)
+
+_WEB_REPLACEMENTS = (
+    (
+        "                    if item_metadata:\n",
+        "                    if not item_metadata:\n"
+        "                        raise RuntimeError('The service has no such track.')\n"
+        "                    if item_metadata:\n",
+    ),
+    (
+        "                with pending_lock:\n                    pending[local_id] = item\n",
+        "                with download_queue_lock:\n"
+        "                    download_queue[local_id] = _failed_lookup(item, e)\n",
+    ),
+    (
+        "        for local_id, item in download_queue.items():\n"
+        "            file.write(item['item_url'] + '\\n')\n",
+        "        for local_id, item in list(download_queue.items()):\n"
+        "            if item['item_status'] not in (\n"
+        "                'Downloaded', 'Already Exists', 'Failed', 'Cancelled', 'Unavailable', 'Deleted'\n"
+        "            ):\n"
+        "                file.write(item['item_url'] + '\\n')\n",
+    ),
+    ("    subprocess.Popen([sys.executable, '-m', 'onthespot.web'] + (sys.argv[1:]))\n", ""),
+)
+
+_FAILED_LOOKUP = '''
+
+def _failed_lookup(item, error):
+    return {
+        **item,
+        'available': True,
+        'item_status': 'Failed',
+        'error': str(error),
+        'file_path': None,
+        'item_name': '',
+        'item_by': '',
+        'item_thumbnail': '',
+        'item_url': '',
+        'progress': 0,
+    }
 '''
 
 
+def _replace_each(source: str, replacements: tuple[tuple[str, str], ...]) -> str:
+    for old, new in replacements:
+        if source.count(old) != 1:
+            raise PatchError(f"onthespot patch no longer applies ({old.strip()!r})")
+        source = source.replace(old, new)
+    return source
+
+
+def patch_web(source: str) -> str:
+    return _replace_each(source, _WEB_REPLACEMENTS) + _FAILED_LOOKUP
+
+
 def patch_downloader(source: str) -> str:
-    source = _patch_youtube_music_format(source)
+    source = _replace_each(_patch_youtube_music_format(source), _DEEZER_REPLACEMENTS)
+    source, failures = _FAILED_RE.subn(_FAILED_SUB, source)
+    if failures == 0:
+        raise PatchError("onthespot failure reason patch no longer applies")
     chunk_emits = source.count(_CHUNK_EMIT)
     source, chunk_sites = _CHUNK_RE.subn(_CHUNK_SUB, source)
     source, hook_sites = _HOOK_RE.subn(_HOOK_SUB, source)
@@ -102,12 +182,12 @@ def _patch_youtube_music_format(source: str) -> str:
     return source[:start] + block + source[end:]
 
 
-def install_patched_downloader() -> None:
-    """Load `onthespot.downloader` from patched source; must run before anything imports it."""
-    spec = importlib.util.find_spec("onthespot.downloader")
+def install_patched(name: str, patch: Callable[[str], str]) -> None:
+    """Load the module `name` from patched source; must run before anything imports it."""
+    spec = importlib.util.find_spec(name)
     if spec is None or spec.origin is None:
         raise PatchError("onthespot is not installed")
-    patched = patch_downloader(Path(spec.origin).read_text(encoding="utf-8"))
+    patched = patch(Path(spec.origin).read_text(encoding="utf-8"))
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     exec(compile(patched, spec.origin, "exec"), module.__dict__)
@@ -137,7 +217,8 @@ def main() -> None:
     os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
     if args.download_dir is not None:
         set_download_dir(Path(os.environ["ONTHESPOTDIR"]), args.download_dir)
-    install_patched_downloader()
+    install_patched("onthespot.downloader", patch_downloader)
+    install_patched("onthespot.web", patch_web)
     if args.check:
         print("onthespot patches apply")
         return

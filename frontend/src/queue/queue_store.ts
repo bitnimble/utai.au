@@ -1,6 +1,7 @@
 import { makeAutoObservable, observable } from 'mobx';
 import type { PreparedSong } from 'src/karaoke/song_bundle';
 import type { AppSettingsStore } from 'src/settings/app_settings_store';
+import { songVideoId } from 'src/video/youtube';
 import type { PrepareStage, QueueSource } from './prepare_song';
 
 export type QueueItemId = string;
@@ -10,6 +11,8 @@ export type QueueItemStatus =
   | PrepareStage
   | { kind: 'downloadingVideo' }
   | { kind: 'ready'; song: PreparedSong }
+  /** Still so while its download is tried again, until that delivers. */
+  | { kind: 'paused'; message: string; retryAtMs: number }
   | { kind: 'failed'; message: string };
 
 /** Immutable; the presenter swaps in a fresh item to change one. */
@@ -59,12 +62,28 @@ export class QueueStore {
   }
 
   get workingItems(): QueueItem[] {
-    return this.items.filter((i) => i.status.kind !== 'failed').slice(0, this.settings.downloadAhead);
+    const working: QueueItem[] = [];
+    let unpaused = 0;
+    for (const item of this.items) {
+      if (item.status.kind === 'failed') continue;
+      // Only YouTube pauses downloads. Passing over a paused song for another of its songs would
+      // work through the whole queue asking it, so for those a paused song keeps its place.
+      const ahead = needsYoutube(item) ? working.length : unpaused;
+      if (ahead >= this.settings.downloadAhead) continue;
+      working.push(item);
+      if (item.status.kind !== 'paused') unpaused++;
+    }
+    return working;
   }
 
-  /** The song that plays next; failed items are passed over. */
+  /** The song that plays next; failed items are passed over, as are paused ones if another can play. */
   get nextPlayable(): QueueItem | undefined {
-    return this.items.find((i) => i.status.kind !== 'failed');
+    return this.workingItems.find((i) => i.status.kind !== 'paused') ?? this.workingItems[0];
+  }
+
+  get resumeAtMs(): number | undefined {
+    const times = this.workingItems.flatMap(({ status }) => (status.kind === 'paused' ? [status.retryAtMs] : []));
+    return times.length === 0 ? undefined : Math.min(...times);
   }
 
   get nextReadySong(): PreparedSong | undefined {
@@ -73,7 +92,8 @@ export class QueueStore {
   }
 
   get canSkip(): boolean {
-    return !this.awaitingNext && this.starting == null && this.nextPlayable != null;
+    const next = this.nextPlayable;
+    return !this.awaitingNext && this.starting == null && next != null && next.status.kind !== 'paused';
   }
 
   /** The song the player is idle waiting on, if any. */
@@ -84,4 +104,8 @@ export class QueueStore {
   get nextToPrepare(): QueueItem | undefined {
     return this.workingItems.find((i) => i.status.kind === 'waiting');
   }
+}
+
+function needsYoutube({ source, status }: QueueItem): boolean {
+  return source.kind === 'streaming' && status.kind !== 'ready' && songVideoId(source.track) != null;
 }

@@ -117,3 +117,39 @@ test('playlists: imports a playlist, finishes its matches, fixes one by hand, sy
   await page.getByTestId('playlist-queue-all').click();
   await expect.poll(() => hostQueueTitles(page)).toEqual(['Alpha', 'Delta', 'Bravo', 'Charlie (Live)']);
 });
+
+test('playlists: queueing one while YouTube refuses downloads asks for no more than the songs next in line', async ({
+  page,
+}) => {
+  const long = playlist(
+    1,
+    Array.from({ length: 20 }, (_, i) => {
+      const id = `video${String(i).padStart(6, '0')}`;
+      const song = { ...track(id, `Song ${i}`), sourceUrl: `https://music.youtube.com/watch?v=${id}` };
+      return { id: `e-${id}`, status: 'ready', track: song, origin: song };
+    }),
+  );
+  let downloads = 0;
+  await page.route('**/api/music/**', async (route) => {
+    const path = new URL(route.request().url()).pathname.replace(/^.*\/music\//, '');
+    if (path === 'playlists') return route.fulfill({ json: { playlists: [{ ...long, songCount: 20 }] } });
+    if (path === 'playlists/p1') return route.fulfill({ json: long });
+    if (path === 'fetch') return route.fulfill({ json: { jobId: `j${++downloads}` } });
+    return route.fulfill({
+      json: { frac: 0, audio: null, error: 'YouTube is refusing downloads for now.', retryInSec: 900, videoDone: true },
+    });
+  });
+
+  await page.goto(HOST_PATH);
+  await page.getByTestId('queue-open').click();
+  await page.getByTestId('queue-tab-playlists').click();
+  await page.getByTestId('playlist-row').click();
+  await page.getByTestId('playlist-queue-all').click();
+  await page.getByTestId('queue-tab-current').click();
+
+  const paused = page.getByTestId('queue-sidebar').getByText(/^Paused until .+: YouTube is refusing/);
+  await expect(paused).toHaveCount(5);
+  await expect(page.getByTestId('downloads-paused')).toHaveCount(1);
+  expect(await hostQueueTitles(page)).toHaveLength(20);
+  expect(downloads).toBe(5);
+});

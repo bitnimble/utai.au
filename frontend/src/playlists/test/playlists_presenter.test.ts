@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { beforeEach, describe, expect, test } from 'bun:test';
 import { observable, runInAction } from 'mobx';
 import type { TrackResult } from 'src/net/music_source_client';
 import { type Playlist, type PlaylistEntry, type PlaylistSummary, summarize } from 'src/net/playlists_client';
@@ -90,7 +90,7 @@ function heldCall<T>(): { call: () => Promise<T>; answers: Array<HeldAnswer<T>> 
   return { call: () => new Promise<T>((resolve, reject) => answers.push({ resolve, reject })), answers };
 }
 
-afterEach(() => {
+beforeEach(() => {
   runInAction(() => {
     toastStore.toasts = [];
   });
@@ -103,6 +103,18 @@ describe('PlaylistsPresenter', () => {
     await flush();
     presenter.queueAll();
     expect(queued).toEqual([[track('a'), track('c')]]);
+    expect(toastStore.toasts).toEqual([]);
+  });
+
+  test('queueing a whole playlist says how many songs are still being matched', async () => {
+    const matching: PlaylistEntry = { id: 'e-d', status: 'matching', track: null, origin: track('d') };
+    const { presenter, queued } = setup({ get: async () => ({ ...ROAD_TRIP, entries: [readyEntry('a'), matching] }) });
+    presenter.open('p1');
+    await flush();
+    presenter.queueAll();
+    presenter.queueAll();
+    expect(queued).toEqual([[track('a')], [track('a')]]);
+    expect(toastStore.toasts.map((t) => t.message)).toEqual(['Left out 1 song still being matched.']);
   });
 
   test('a playlist changed elsewhere shows when open, and its count updates in the list', async () => {
